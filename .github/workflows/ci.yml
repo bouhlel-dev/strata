@@ -1,0 +1,17 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test (milestone 1)
+        run: cargo test -p faultfs -p storage
+      - name: Cargo fmt check
+        run: cargo fmt --all --check
+        continue-on-error: true

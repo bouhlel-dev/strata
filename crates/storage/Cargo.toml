@@ -1,0 +1,16 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+crc32c.workspace = true
+parking_lot.workspace = true
+faultfs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rand.workspace = true
