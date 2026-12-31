@@ -7,3 +7,10 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
+parking_lot.workspace = true
+storage.workspace = true
+faultfs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rand.workspace = true

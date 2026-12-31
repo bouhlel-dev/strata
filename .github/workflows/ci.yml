@@ -10,8 +10,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cargo test (milestone 1)
-        run: cargo test -p faultfs -p storage
+      - name: Cargo test (milestones 1-2)
+        run: cargo test -p faultfs -p storage -p btree
       - name: Cargo fmt check
         run: cargo fmt --all --check
         continue-on-error: true
