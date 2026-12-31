@@ -1,5 +1,9 @@
-//! sql crate (scaffold).
+//! SQL lexer, parser, and AST (Strata SQL subset).
 
-pub fn scaffold() -> &'static str {
-    "sql"
-}
+pub mod ast;
+pub mod lexer;
+pub mod parser;
+
+pub use ast::*;
+pub use lexer::{Lexer, Token, TokenKind};
+pub use parser::{Parser, parse_sql};

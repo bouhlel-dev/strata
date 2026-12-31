@@ -1,0 +1,471 @@
+use crate::ast::*;
+use crate::lexer::{Lexer, Token, TokenKind};
+
+pub struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+pub fn parse_sql(input: &str) -> Result<Vec<Statement>, String> {
+    let mut lexer = Lexer::new(input);
+    let tokens = lexer.tokenize()?;
+    let mut p = Parser { tokens, pos: 0 };
+    let mut stmts = Vec::new();
+    while !p.at(TokenKind::Eof) {
+        if p.at(TokenKind::Semicolon) {
+            p.bump();
+            continue;
+        }
+        stmts.push(p.parse_statement()?);
+        if p.at(TokenKind::Semicolon) {
+            p.bump();
+        }
+    }
+    Ok(stmts)
+}
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos]
+    }
+    fn at(&self, k: TokenKind) -> bool {
+        self.peek().kind == k
+    }
+    fn bump(&mut self) -> Token {
+        let t = self.tokens[self.pos].clone();
+        if t.kind != TokenKind::Eof {
+            self.pos += 1;
+        }
+        t
+    }
+    fn expect(&mut self, k: TokenKind) -> Result<Token, String> {
+        if self.at(k.clone()) {
+            Ok(self.bump())
+        } else {
+            Err(format!(
+                "expected {:?} at pos {}, got {:?}",
+                k,
+                self.peek().pos,
+                self.peek().kind
+            ))
+        }
+    }
+    fn consume_if(&mut self, k: TokenKind) -> bool {
+        if self.at(k) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_statement(&mut self) -> Result<Statement, String> {
+        match &self.peek().kind {
+            TokenKind::Create => self.parse_create(),
+            TokenKind::Drop => self.parse_drop(),
+            TokenKind::Insert => self.parse_insert(),
+            TokenKind::Select => self.parse_select().map(Statement::Select),
+            k => Err(format!(
+                "unexpected token {:?} at pos {}",
+                k,
+                self.peek().pos
+            )),
+        }
+    }
+
+    fn parse_create(&mut self) -> Result<Statement, String> {
+        self.expect(TokenKind::Create)?;
+        self.expect(TokenKind::Table)?;
+        let if_not_exists = if self.consume_if(TokenKind::If) {
+            self.expect(TokenKind::Not)?;
+            self.expect(TokenKind::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.expect_ident()?;
+        self.expect(TokenKind::LParen)?;
+        let mut cols = Vec::new();
+        loop {
+            cols.push(self.parse_column_def()?);
+            if !self.consume_if(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(Statement::CreateTable(CreateTable {
+            name,
+            columns: cols,
+            if_not_exists,
+        }))
+    }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef, String> {
+        let name = self.expect_ident()?;
+        let data_type = self.parse_type()?;
+        let mut nullable = true;
+        let mut primary_key = false;
+        loop {
+            if self.consume_if(TokenKind::Primary) {
+                self.expect(TokenKind::Key)?;
+                primary_key = true;
+                nullable = false;
+                continue;
+            }
+            if self.consume_if(TokenKind::Not) {
+                self.expect(TokenKind::Null)?;
+                nullable = false;
+                continue;
+            }
+            if self.consume_if(TokenKind::Null) {
+                nullable = true;
+                continue;
+            }
+            break;
+        }
+        Ok(ColumnDef {
+            name,
+            data_type,
+            nullable,
+            primary_key,
+        })
+    }
+
+    fn parse_type(&mut self) -> Result<DataType, String> {
+        let t = self.bump();
+        Ok(match t.kind {
+            TokenKind::Int => DataType::Int,
+            TokenKind::BigInt => DataType::BigInt,
+            TokenKind::FloatKw => DataType::Float,
+            TokenKind::Bool => DataType::Bool,
+            TokenKind::Text => DataType::Text,
+            TokenKind::Timestamp => DataType::Timestamp,
+            _ => return Err(format!("expected type at pos {}", t.pos)),
+        })
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement, String> {
+        self.expect(TokenKind::Drop)?;
+        self.expect(TokenKind::Table)?;
+        let if_exists = if self.consume_if(TokenKind::If) {
+            self.expect(TokenKind::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.expect_ident()?;
+        Ok(Statement::DropTable(DropTable { name, if_exists }))
+    }
+
+    fn parse_insert(&mut self) -> Result<Statement, String> {
+        self.expect(TokenKind::Insert)?;
+        self.expect(TokenKind::Into)?;
+        let table = self.expect_ident()?;
+        let columns = if self.consume_if(TokenKind::LParen) {
+            let mut cols = vec![self.expect_ident()?];
+            while self.consume_if(TokenKind::Comma) {
+                cols.push(self.expect_ident()?);
+            }
+            self.expect(TokenKind::RParen)?;
+            Some(cols)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Values)?;
+        let mut values = Vec::new();
+        loop {
+            self.expect(TokenKind::LParen)?;
+            let mut row = vec![self.parse_expr()?];
+            while self.consume_if(TokenKind::Comma) {
+                row.push(self.parse_expr()?);
+            }
+            self.expect(TokenKind::RParen)?;
+            values.push(row);
+            if !self.consume_if(TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::Insert(Insert {
+            table,
+            columns,
+            values,
+        }))
+    }
+
+    fn parse_select(&mut self) -> Result<Select, String> {
+        self.expect(TokenKind::Select)?;
+        let mut items = Vec::new();
+        loop {
+            if self.consume_if(TokenKind::Star) {
+                items.push(SelectItem::Wildcard);
+            } else {
+                let expr = self.parse_expr()?;
+                let alias = if self.consume_if(TokenKind::As) {
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
+                items.push(SelectItem::Expr { expr, alias });
+            }
+            if !self.consume_if(TokenKind::Comma) {
+                break;
+            }
+        }
+        let from = if self.consume_if(TokenKind::From) {
+            let name = self.expect_ident()?;
+            let alias = if self.consume_if(TokenKind::As) {
+                Some(self.expect_ident()?)
+            } else if matches!(self.peek().kind, TokenKind::Ident) {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            Some(TableRef { name, alias })
+        } else {
+            None
+        };
+        let where_clause = if self.consume_if(TokenKind::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let mut order_by = Vec::new();
+        if self.consume_if(TokenKind::Order) {
+            self.expect(TokenKind::By)?;
+            loop {
+                let expr = self.parse_expr()?;
+                let asc = if self.consume_if(TokenKind::Desc) {
+                    false
+                } else {
+                    self.consume_if(TokenKind::Asc);
+                    true
+                };
+                order_by.push(OrderBy { expr, asc });
+                if !self.consume_if(TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        let limit = if self.consume_if(TokenKind::Limit) {
+            let t = self.expect(TokenKind::Integer)?;
+            Some(
+                t.lexeme
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid limit at {}", t.pos))?,
+            )
+        } else {
+            None
+        };
+        Ok(Select {
+            items,
+            from,
+            where_clause,
+            order_by,
+            limit,
+        })
+    }
+
+    fn expect_ident(&mut self) -> Result<String, String> {
+        let t = self.bump();
+        match t.kind {
+            TokenKind::Ident => Ok(t.lexeme),
+            // allow some keywords as identifiers in loose contexts? keep strict for now
+            _ => Err(format!(
+                "expected identifier at pos {}, got {:?}",
+                t.pos, t.kind
+            )),
+        }
+    }
+
+    // Pratt/precedence expression parser
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_and()?;
+        while self.consume_if(TokenKind::Or) {
+            let right = self.parse_and()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinaryOp::Or,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_cmp()?;
+        while self.consume_if(TokenKind::And) {
+            let right = self.parse_cmp()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op: BinaryOp::And,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_add()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Eq => BinaryOp::Eq,
+                TokenKind::Neq => BinaryOp::Neq,
+                TokenKind::Lt => BinaryOp::Lt,
+                TokenKind::LtEq => BinaryOp::LtEq,
+                TokenKind::Gt => BinaryOp::Gt,
+                TokenKind::GtEq => BinaryOp::GtEq,
+                _ => break,
+            };
+            self.bump();
+            let right = self.parse_add()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_mul()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Plus => BinaryOp::Add,
+                TokenKind::Minus => BinaryOp::Sub,
+                _ => break,
+            };
+            self.bump();
+            let right = self.parse_mul()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => BinaryOp::Mul,
+                TokenKind::Slash => BinaryOp::Div,
+                _ => break,
+            };
+            self.bump();
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.consume_if(TokenKind::Not) {
+            return Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(self.parse_unary()?),
+            });
+        }
+        if self.consume_if(TokenKind::Minus) {
+            return Ok(Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(self.parse_unary()?),
+            });
+        }
+        self.parse_primary()
+    }
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        let t = self.peek().clone();
+        match t.kind {
+            TokenKind::Integer => {
+                self.bump();
+                Ok(Expr::Integer(
+                    t.lexeme
+                        .parse()
+                        .map_err(|_| format!("bad int at {}", t.pos))?,
+                ))
+            }
+            TokenKind::Float => {
+                self.bump();
+                Ok(Expr::Float(
+                    t.lexeme
+                        .parse()
+                        .map_err(|_| format!("bad float at {}", t.pos))?,
+                ))
+            }
+            TokenKind::String => {
+                self.bump();
+                Ok(Expr::String(t.lexeme))
+            }
+            TokenKind::True => {
+                self.bump();
+                Ok(Expr::Bool(true))
+            }
+            TokenKind::False => {
+                self.bump();
+                Ok(Expr::Bool(false))
+            }
+            TokenKind::Null => {
+                self.bump();
+                Ok(Expr::Null)
+            }
+            TokenKind::Ident => {
+                self.bump();
+                if self.consume_if(TokenKind::Dot) {
+                    let col = self.expect_ident()?;
+                    Ok(Expr::Qualified {
+                        table: t.lexeme,
+                        column: col,
+                    })
+                } else {
+                    Ok(Expr::Identifier(t.lexeme))
+                }
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let e = self.parse_expr()?;
+                self.expect(TokenKind::RParen)?;
+                Ok(Expr::Paren(Box::new(e)))
+            }
+            _ => Err(format!("unexpected token {:?} at pos {}", t.kind, t.pos)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_create_insert_select() {
+        let stmts = parse_sql(
+            r#"
+            CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, active BOOL);
+            INSERT INTO users (id, name, active) VALUES (1, 'Alice', true), (2, 'Bob', false);
+            SELECT id, name FROM users WHERE active = true ORDER BY id DESC LIMIT 10;
+        "#,
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 3);
+        match &stmts[0] {
+            Statement::CreateTable(c) => {
+                assert_eq!(c.name, "users");
+                assert_eq!(c.columns.len(), 3);
+            }
+            _ => panic!("expected create"),
+        }
+        match &stmts[2] {
+            Statement::Select(s) => {
+                assert_eq!(s.items.len(), 2);
+                assert!(s.where_clause.is_some());
+                assert_eq!(s.limit, Some(10));
+            }
+            _ => panic!("expected select"),
+        }
+    }
+}
