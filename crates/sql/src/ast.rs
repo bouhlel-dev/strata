@@ -4,6 +4,11 @@ pub enum Statement {
     DropTable(DropTable),
     Insert(Insert),
     Select(Select),
+    Begin(Option<String>),
+    Commit,
+    Rollback(Option<String>),
+    Savepoint(String),
+    ReleaseSavepoint(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,11 +51,44 @@ pub struct Insert {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    pub with: Vec<Cte>,
     pub items: Vec<SelectItem>,
-    pub from: Option<TableRef>,
+    pub from: Option<FromItem>,
     pub where_clause: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    pub query: Box<Select>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FromItem {
+    Table(TableRef),
+    Join {
+        left: Box<FromItem>,
+        right: Box<FromItem>,
+        join_type: JoinType,
+        on: Option<Expr>,
+    },
+    Subquery {
+        query: Box<Select>,
+        alias: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinType {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
 }
 
 #[derive(Debug, Clone, PartialEq)]

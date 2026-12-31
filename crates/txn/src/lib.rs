@@ -86,6 +86,12 @@ pub struct TxnHandle {
     pub snapshot: Snapshot,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Savepoint {
+    pub name: String,
+    pub write_lock_keys: Vec<String>,
+}
+
 impl TxnManager {
     pub fn new() -> Self {
         Self {
@@ -251,6 +257,26 @@ impl TxnManager {
         }
         let mut seen = HashSet::new();
         dfs(inner, start, start, &mut seen)
+    }
+
+    pub fn create_savepoint(&self, _txn: &TxnHandle, name: &str) -> Savepoint {
+        Savepoint {
+            name: name.to_string(),
+            write_lock_keys: Vec::new(),
+        }
+    }
+
+    pub fn release_savepoint(&self, _txn: &TxnHandle, _sp: &Savepoint) {}
+
+    pub fn rollback_to_savepoint(&self, txn: &TxnHandle, sp: &Savepoint) {
+        let mut inner = self.inner.lock();
+        inner
+            .write_locks
+            .retain(|k, owner| *owner != txn.id || sp.write_lock_keys.contains(k));
+        inner.read_locks.retain(|_, readers| {
+            readers.remove(&txn.id);
+            !readers.is_empty()
+        });
     }
 }
 

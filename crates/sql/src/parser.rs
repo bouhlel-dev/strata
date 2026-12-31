@@ -65,6 +65,28 @@ impl Parser {
             TokenKind::Drop => self.parse_drop(),
             TokenKind::Insert => self.parse_insert(),
             TokenKind::Select => self.parse_select().map(Statement::Select),
+            TokenKind::Begin => {
+                self.bump();
+                Ok(Statement::Begin(None))
+            }
+            TokenKind::Commit => {
+                self.bump();
+                Ok(Statement::Commit)
+            }
+            TokenKind::Rollback => {
+                self.bump();
+                Ok(Statement::Rollback(None))
+            }
+            TokenKind::Savepoint => {
+                self.bump();
+                let name = self.expect_ident()?;
+                Ok(Statement::Savepoint(name))
+            }
+            TokenKind::Release => {
+                self.bump();
+                let name = self.expect_ident()?;
+                Ok(Statement::ReleaseSavepoint(name))
+            }
             k => Err(format!(
                 "unexpected token {:?} at pos {}",
                 k,
@@ -212,19 +234,26 @@ impl Parser {
             }
         }
         let from = if self.consume_if(TokenKind::From) {
-            let name = self.expect_ident()?;
-            let alias = if self.consume_if(TokenKind::As) {
-                Some(self.expect_ident()?)
-            } else if matches!(self.peek().kind, TokenKind::Ident) {
-                Some(self.expect_ident()?)
-            } else {
-                None
-            };
-            Some(TableRef { name, alias })
+            Some(self.parse_from_item()?)
         } else {
             None
         };
         let where_clause = if self.consume_if(TokenKind::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let mut group_by = Vec::new();
+        if self.consume_if(TokenKind::Group) {
+            self.expect(TokenKind::By)?;
+            loop {
+                group_by.push(self.parse_expr()?);
+                if !self.consume_if(TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        let having = if self.consume_if(TokenKind::Having) {
             Some(self.parse_expr()?)
         } else {
             None
@@ -257,14 +286,103 @@ impl Parser {
             None
         };
         Ok(Select {
+            with: vec![],
             items,
             from,
             where_clause,
+            group_by,
+            having,
             order_by,
             limit,
         })
     }
 
+    fn parse_from_item(&mut self) -> Result<FromItem, String> {
+        let mut left = self.parse_table_ref()?;
+        loop {
+            let join_type = if self.consume_if(TokenKind::Join) {
+                Some(JoinType::Inner)
+            } else if self.consume_if(TokenKind::Inner) {
+                self.expect(TokenKind::Join)?;
+                Some(JoinType::Inner)
+            } else if self.consume_if(TokenKind::Left) {
+                self.consume_if(TokenKind::Outer);
+                self.expect(TokenKind::Join)?;
+                Some(JoinType::Left)
+            } else if self.consume_if(TokenKind::Right) {
+                self.consume_if(TokenKind::Outer);
+                self.expect(TokenKind::Join)?;
+                Some(JoinType::Right)
+            } else if self.consume_if(TokenKind::Full) {
+                self.consume_if(TokenKind::Outer);
+                self.expect(TokenKind::Join)?;
+                Some(JoinType::Full)
+            } else if self.consume_if(TokenKind::Cross) {
+                self.expect(TokenKind::Join)?;
+                Some(JoinType::Cross)
+            } else {
+                None
+            };
+            let Some(jt) = join_type else {
+                break;
+            };
+            let right = self.parse_table_ref()?;
+            let on = if matches!(jt, JoinType::Cross) {
+                None
+            } else {
+                self.expect(TokenKind::On)?;
+                Some(self.parse_expr()?)
+            };
+            left = FromItem::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: jt,
+                on,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_table_ref(&mut self) -> Result<FromItem, String> {
+        if self.consume_if(TokenKind::LParen) {
+            let q = self.parse_select()?;
+            self.expect(TokenKind::RParen)?;
+            let alias = if self.consume_if(TokenKind::As) {
+                self.expect_ident()?
+            } else {
+                self.expect_ident()?
+            };
+            return Ok(FromItem::Subquery {
+                query: Box::new(q),
+                alias,
+            });
+        }
+        let name = self.expect_ident()?;
+        let alias = if self.consume_if(TokenKind::As) {
+            Some(self.expect_ident()?)
+        } else if matches!(self.peek().kind, TokenKind::Ident)
+            && !matches!(
+                self.peek().lexeme.to_ascii_uppercase().as_str(),
+                "WHERE"
+                    | "GROUP"
+                    | "ORDER"
+                    | "LIMIT"
+                    | "JOIN"
+                    | "INNER"
+                    | "LEFT"
+                    | "RIGHT"
+                    | "FULL"
+                    | "CROSS"
+                    | "ON"
+                    | "HAVING"
+            )
+        {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        Ok(FromItem::Table(TableRef { name, alias }))
+    }
     fn expect_ident(&mut self) -> Result<String, String> {
         let t = self.bump();
         match t.kind {
@@ -421,6 +539,25 @@ impl Parser {
                     Ok(Expr::Qualified {
                         table: t.lexeme,
                         column: col,
+                    })
+                } else if self.consume_if(TokenKind::LParen) {
+                    let mut args = Vec::new();
+                    if !self.at(TokenKind::RParen) {
+                        loop {
+                            if self.consume_if(TokenKind::Star) {
+                                args.push(Expr::Identifier("*".into()));
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
+                            if !self.consume_if(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    Ok(Expr::FunctionCall {
+                        name: t.lexeme,
+                        args,
                     })
                 } else {
                     Ok(Expr::Identifier(t.lexeme))

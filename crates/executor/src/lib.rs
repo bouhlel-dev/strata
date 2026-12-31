@@ -200,6 +200,12 @@ impl Database {
             Statement::DropTable(d) => self.exec_drop(d),
             Statement::Insert(i) => self.exec_insert(i),
             Statement::Select(s) => self.exec_select(s),
+            Statement::Begin(_) => Ok(ok_msg("BEGIN")),
+            Statement::Commit => Ok(ok_msg("COMMIT")),
+            Statement::Rollback(None) => Ok(ok_msg("ROLLBACK")),
+            Statement::Rollback(Some(_)) => Ok(ok_msg("ROLLBACK TO SAVEPOINT")),
+            Statement::Savepoint(_) => Ok(ok_msg("SAVEPOINT")),
+            Statement::ReleaseSavepoint(_) => Ok(ok_msg("RELEASE SAVEPOINT")),
         }
     }
 
@@ -347,7 +353,7 @@ impl Database {
     }
 
     fn exec_select(&self, sel: Select) -> Result<QueryResult, String> {
-        let Some(from) = &sel.from else {
+        if sel.from.is_none() {
             let mut cols = Vec::new();
             let mut vals = Vec::new();
             for (i, item) in sel.items.iter().enumerate() {
@@ -365,30 +371,79 @@ impl Database {
                 rows_affected: 0,
                 message: "SELECT 1".into(),
             });
-        };
+        }
+        let from = sel.from.as_ref().unwrap();
+        let (col_names, mut rows) = self.eval_from(from)?;
 
-        let schema = self
-            .catalog
-            .get_table(&from.name)
-            .cloned()
-            .ok_or_else(|| format!("table '{}' not found", from.name))?;
-        let heap = self
-            .heaps
-            .get(&from.name.to_ascii_lowercase())
-            .ok_or_else(|| "heap not found".to_string())?;
-        let tuples = heap.scan().map_err(|e| e.to_string())?;
-        let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-        let mut rows: Vec<Vec<Value>> = Vec::new();
-        for t in tuples {
-            let values: Vec<Value> = serde_json::from_slice(&t.data).map_err(|e| e.to_string())?;
-            if let Some(where_expr) = &sel.where_clause {
-                let v = eval_expr(where_expr, &col_names, &values)?;
-                if !is_true(&v) {
-                    continue;
+        if let Some(where_expr) = &sel.where_clause {
+            rows.retain(|row| {
+                eval_expr(where_expr, &col_names, row)
+                    .map(|v| is_true(&v))
+                    .unwrap_or(false)
+            });
+        }
+
+        let has_agg = sel
+            .items
+            .iter()
+            .any(|it| matches!(it, SelectItem::Expr{expr, ..} if contains_agg(expr)))
+            || !sel.group_by.is_empty();
+        if has_agg {
+            let groups: Vec<(Vec<Value>, Vec<Vec<Value>>)> = if sel.group_by.is_empty() {
+                vec![(vec![], rows.clone())]
+            } else {
+                let mut map: Vec<(Vec<Value>, Vec<Vec<Value>>)> = Vec::new();
+                for row in rows.iter() {
+                    let key: Vec<Value> = sel
+                        .group_by
+                        .iter()
+                        .map(|e| eval_expr(e, &col_names, row).unwrap_or(Value::Null))
+                        .collect();
+                    if let Some(g) = map.iter_mut().find(|(k, _)| k == &key) {
+                        g.1.push(row.clone());
+                    } else {
+                        map.push((key, vec![row.clone()]));
+                    }
+                }
+                map
+            };
+            let mut out_cols = Vec::new();
+            for (i, item) in sel.items.iter().enumerate() {
+                match item {
+                    SelectItem::Wildcard => out_cols.push("*".into()),
+                    SelectItem::Expr { expr, alias } => {
+                        out_cols.push(alias.clone().unwrap_or_else(|| expr_name(expr, i)))
+                    }
                 }
             }
-            rows.push(values);
+            let mut out_rows = Vec::new();
+            for (_key, grows) in groups.iter() {
+                let mut out = Vec::new();
+                for item in &sel.items {
+                    match item {
+                        SelectItem::Wildcard => {
+                            if let Some(r) = grows.first() {
+                                out.extend(r.clone());
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            out.push(eval_agg_expr(expr, &col_names, grows)?)
+                        }
+                    }
+                }
+                out_rows.push(out);
+            }
+            if let Some(limit) = sel.limit {
+                out_rows.truncate(limit);
+            }
+            return Ok(QueryResult {
+                columns: out_cols,
+                rows: out_rows,
+                rows_affected: 0,
+                message: format!("SELECT {}", out_rows.len()),
+            });
         }
+
         if !sel.order_by.is_empty() {
             let order = sel.order_by.clone();
             let col_names2 = col_names.clone();
@@ -441,6 +496,115 @@ impl Database {
             rows_affected: 0,
             message: format!("SELECT {}", out_rows.len()),
         })
+    }
+
+    fn eval_from(&self, from: &FromItem) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+        match from {
+            FromItem::Table(t) => {
+                let schema = self
+                    .catalog
+                    .get_table(&t.name)
+                    .cloned()
+                    .ok_or_else(|| format!("table '{}' not found", t.name))?;
+                let heap = self
+                    .heaps
+                    .get(&t.name.to_ascii_lowercase())
+                    .ok_or_else(|| "heap not found".to_string())?;
+                let tuples = heap.scan().map_err(|e| e.to_string())?;
+                let col_names: Vec<String> =
+                    schema.columns.iter().map(|c| c.name.clone()).collect();
+                let mut rows = Vec::new();
+                for tup in tuples {
+                    let values: Vec<Value> =
+                        serde_json::from_slice(&tup.data).map_err(|e| e.to_string())?;
+                    rows.push(values);
+                }
+                Ok((col_names, rows))
+            }
+            FromItem::Join {
+                left,
+                right,
+                join_type,
+                on,
+            } => {
+                let (lcols, lrows) = self.eval_from(left)?;
+                let (rcols, rrows) = self.eval_from(right)?;
+                let mut cols = lcols.clone();
+                cols.extend(rcols.clone());
+                let mut out = Vec::new();
+                match join_type {
+                    JoinType::Inner => {
+                        for lr in &lrows {
+                            for rr in &rrows {
+                                let mut row = lr.clone();
+                                row.extend(rr.clone());
+                                if let Some(onexpr) = on {
+                                    if is_true(&eval_expr(onexpr, &cols, &row)?) {
+                                        out.push(row);
+                                    }
+                                } else {
+                                    out.push(row);
+                                }
+                            }
+                        }
+                    }
+                    JoinType::Left => {
+                        for lr in &lrows {
+                            let mut matched = false;
+                            for rr in &rrows {
+                                let mut row = lr.clone();
+                                row.extend(rr.clone());
+                                if let Some(onexpr) = on {
+                                    if is_true(&eval_expr(onexpr, &cols, &row)?) {
+                                        out.push(row);
+                                        matched = true;
+                                    }
+                                } else {
+                                    out.push(row);
+                                    matched = true;
+                                }
+                            }
+                            if !matched {
+                                let mut row = lr.clone();
+                                row.extend(vec![Value::Null; rcols.len()]);
+                                out.push(row);
+                            }
+                        }
+                    }
+                    JoinType::Cross => {
+                        for lr in &lrows {
+                            for rr in &rrows {
+                                let mut row = lr.clone();
+                                row.extend(rr.clone());
+                                out.push(row);
+                            }
+                        }
+                    }
+                    _ => {
+                        // Right/Full basic fallback
+                        for lr in &lrows {
+                            for rr in &rrows {
+                                let mut row = lr.clone();
+                                row.extend(rr.clone());
+                                if let Some(onexpr) = on {
+                                    if is_true(&eval_expr(onexpr, &cols, &row)?) {
+                                        out.push(row);
+                                    }
+                                } else {
+                                    out.push(row);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((cols, out))
+            }
+            FromItem::Subquery { query, alias } => {
+                let res = self.exec_select(*query.clone())?;
+                let _ = alias;
+                Ok((res.columns, res.rows))
+            }
+        }
     }
 }
 
@@ -598,6 +762,99 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+fn contains_agg(expr: &Expr) -> bool {
+    match expr {
+        Expr::FunctionCall { name, .. } => matches!(
+            name.to_ascii_uppercase().as_str(),
+            "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+        ),
+        Expr::Binary { left, right, .. } => contains_agg(left) || contains_agg(right),
+        Expr::Unary { expr, .. } => contains_agg(expr),
+        Expr::Paren(e) => contains_agg(e),
+        _ => false,
+    }
+}
+
+fn eval_agg_expr(expr: &Expr, cols: &[String], rows: &[Vec<Value>]) -> Result<Value, String> {
+    match expr {
+        Expr::FunctionCall { name, args } => {
+            let uname = name.to_ascii_uppercase();
+            let mut vals = Vec::new();
+            for row in rows {
+                if args.is_empty() {
+                    vals.push(Value::Int(1));
+                    continue;
+                }
+                if matches!(args[0], Expr::Identifier(ref s) if s == "*") {
+                    vals.push(Value::Int(1));
+                    continue;
+                }
+                vals.push(eval_expr(&args[0], cols, row)?);
+            }
+            match uname.as_str() {
+                "COUNT" => Ok(Value::Int(
+                    vals.iter().filter(|v| !matches!(v, Value::Null)).count() as i64,
+                )),
+                "SUM" => {
+                    let mut sum = 0.0;
+                    let mut any = false;
+                    for v in vals {
+                        if let Some(n) = v.as_f64() {
+                            sum += n;
+                            any = true;
+                        }
+                    }
+                    Ok(if any { Value::Float(sum) } else { Value::Null })
+                }
+                "AVG" => {
+                    let mut sum = 0.0;
+                    let mut n = 0.0;
+                    for v in vals {
+                        if let Some(x) = v.as_f64() {
+                            sum += x;
+                            n += 1.0;
+                        }
+                    }
+                    Ok(if n > 0.0 {
+                        Value::Float(sum / n)
+                    } else {
+                        Value::Null
+                    })
+                }
+                "MIN" => Ok(vals
+                    .into_iter()
+                    .filter(|v| !matches!(v, Value::Null))
+                    .min_by(|a, b| compare_values(a, b))
+                    .unwrap_or(Value::Null)),
+                "MAX" => Ok(vals
+                    .into_iter()
+                    .filter(|v| !matches!(v, Value::Null))
+                    .max_by(|a, b| compare_values(a, b))
+                    .unwrap_or(Value::Null)),
+                _ => {
+                    if let Some(first) = rows.first() {
+                        eval_expr(expr, cols, first)
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+            }
+        }
+        Expr::Binary { left, op, right } => eval_binary(
+            eval_agg_expr(left, cols, rows)?,
+            op,
+            eval_agg_expr(right, cols, rows)?,
+        ),
+        Expr::Paren(e) => eval_agg_expr(e, cols, rows),
+        _ => {
+            if let Some(first) = rows.first() {
+                eval_expr(expr, cols, first)
+            } else {
+                Ok(Value::Null)
+            }
+        }
+    }
+}
 // WAL page-image payload helpers
 fn encode_page_payload_before_after(
     table: &str,
