@@ -1,4 +1,4 @@
-//! Basic query executor (milestone 3: single-table queries).
+//! Basic query executor (milestone 4: WAL + recovery integration).
 
 use catalog::{Catalog, Column, TableSchema};
 use faultfs::FaultFs;
@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use storage::{BufferPoolConfig, HeapFile};
+use wal::{INVALID_LSN, RecordType, WalManager, WalRecord, analyze, read_all_records_from_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Value {
@@ -63,6 +64,8 @@ pub struct Database {
     fs: FaultFs,
     catalog: Catalog,
     heaps: HashMap<String, Arc<HeapFile>>,
+    wal: WalManager,
+    next_txn: u64,
 }
 
 impl Database {
@@ -70,13 +73,22 @@ impl Database {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let fs = FaultFs::new(Default::default());
+        let wal_path = dir.join("wal.log");
+        let wal = if wal_path.exists() {
+            WalManager::open(&fs, &wal_path)?
+        } else {
+            WalManager::create(&fs, &wal_path)?
+        };
         let mut db = Self {
             dir,
             fs,
             catalog: Catalog::new(),
             heaps: HashMap::new(),
+            wal,
+            next_txn: 1,
         };
         db.load_catalog()?;
+        db.recover()?;
         Ok(db)
     }
 
@@ -85,6 +97,9 @@ impl Database {
     }
     fn table_path(&self, name: &str) -> PathBuf {
         self.dir.join(format!("{}.heap", name.to_ascii_lowercase()))
+    }
+    fn wal_path(&self) -> PathBuf {
+        self.dir.join("wal.log")
     }
 
     fn load_catalog(&mut self) -> Result<(), String> {
@@ -118,6 +133,56 @@ impl Database {
         }
         let bytes = serde_json::to_vec_pretty(&schemas).map_err(|e| e.to_string())?;
         std::fs::write(self.catalog_path(), bytes).map_err(|e| e.to_string())
+    }
+
+    /// ARIES-lite recovery: redo committed page mutations, undo losers.
+    fn recover(&mut self) -> Result<(), String> {
+        let records = read_all_records_from_path(&self.wal_path())?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let (winners, losers) = analyze(&records);
+        // REDO: apply after-images for committed txns in LSN order
+        for r in &records {
+            if winners.contains(&r.txn_id)
+                && matches!(r.rtype, RecordType::HeapInsert | RecordType::HeapUpdate)
+            {
+                self.apply_after_image(r)?;
+            }
+        }
+        // UNDO: apply before-images for loser txns in reverse LSN order
+        for r in records.iter().rev() {
+            if losers.contains(&r.txn_id)
+                && matches!(
+                    r.rtype,
+                    RecordType::HeapInsert | RecordType::HeapUpdate | RecordType::HeapDelete
+                )
+            {
+                self.apply_before_image(r)?;
+            }
+        }
+        // flush recovered heaps
+        for heap in self.heaps.values() {
+            heap.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn apply_after_image(&self, r: &WalRecord) -> Result<(), String> {
+        let (table, after) = decode_page_payload(&r.payload)?;
+        let Some(heap) = self.heaps.get(&table.to_ascii_lowercase()) else {
+            return Ok(());
+        };
+        write_page_image(heap, r.page_id, &after)?;
+        Ok(())
+    }
+    fn apply_before_image(&self, r: &WalRecord) -> Result<(), String> {
+        let (table, before, _after) = decode_page_payload_before_after(&r.payload)?;
+        let Some(heap) = self.heaps.get(&table.to_ascii_lowercase()) else {
+            return Ok(());
+        };
+        write_page_image(heap, r.page_id, &before)?;
+        Ok(())
     }
 
     pub fn execute(&mut self, sql_text: &str) -> Result<Vec<QueryResult>, String> {
@@ -177,7 +242,9 @@ impl Database {
             return Err(format!("table '{}' does not exist", d.name));
         }
         self.catalog.drop_table(&name)?;
-        self.heaps.remove(&name);
+        if let Some(heap) = self.heaps.remove(&name) {
+            heap.flush().map_err(|e| e.to_string())?;
+        }
         let path = self.table_path(&name);
         if path.exists() {
             std::fs::remove_file(path).map_err(|e| e.to_string())?;
@@ -210,6 +277,20 @@ impl Database {
         } else {
             (0..schema.columns.len()).collect()
         };
+
+        let txn_id = self.next_txn;
+        self.next_txn += 1;
+        let mut prev = INVALID_LSN;
+        prev = self.wal.append(WalRecord {
+            lsn: 0,
+            prev_lsn: prev,
+            txn_id,
+            rtype: RecordType::Begin,
+            page_id: 0,
+            payload: vec![],
+            undo_next_lsn: 0,
+        })?;
+
         let mut count = 0usize;
         for row_exprs in ins.values {
             if row_exprs.len() != col_indexes.len() {
@@ -219,16 +300,43 @@ impl Database {
             for (i, expr) in row_exprs.iter().enumerate() {
                 values[col_indexes[i]] = eval_literal(expr)?;
             }
-            // basic nullability check
             for (col, val) in schema.columns.iter().zip(values.iter()) {
                 if !col.nullable && matches!(val, Value::Null) {
                     return Err(format!("column '{}' is NOT NULL", col.name));
                 }
             }
             let bytes = serde_json::to_vec(&values).map_err(|e| e.to_string())?;
-            heap.insert(&bytes).map_err(|e| e.to_string())?;
+            let (rid, before, after) =
+                heap.insert_with_images(&bytes).map_err(|e| e.to_string())?;
+            let payload = encode_page_payload_before_after(&schema.name, &before, &after);
+            prev = self.wal.append(WalRecord {
+                lsn: 0,
+                prev_lsn: prev,
+                txn_id,
+                rtype: RecordType::HeapInsert,
+                page_id: rid.page_id,
+                payload,
+                undo_next_lsn: 0,
+            })?;
+            // set page lsn (best-effort; stored in page header)
+            let mut guard = heap
+                .pool()
+                .fetch_page(rid.page_id)
+                .map_err(|e| e.to_string())?;
+            guard.write(|p| p.set_lsn(prev));
+            drop(guard);
             count += 1;
         }
+        let _commit = self.wal.append(WalRecord {
+            lsn: 0,
+            prev_lsn: prev,
+            txn_id,
+            rtype: RecordType::Commit,
+            page_id: 0,
+            payload: vec![],
+            undo_next_lsn: 0,
+        })?;
+        self.wal.flush()?; // WAL before data flush
         heap.flush().map_err(|e| e.to_string())?;
         Ok(QueryResult {
             columns: vec![],
@@ -239,7 +347,6 @@ impl Database {
     }
 
     fn exec_select(&self, sel: Select) -> Result<QueryResult, String> {
-        // no FROM: evaluate constant projection
         let Some(from) = &sel.from else {
             let mut cols = Vec::new();
             let mut vals = Vec::new();
@@ -270,7 +377,6 @@ impl Database {
             .get(&from.name.to_ascii_lowercase())
             .ok_or_else(|| "heap not found".to_string())?;
         let tuples = heap.scan().map_err(|e| e.to_string())?;
-
         let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
         let mut rows: Vec<Vec<Value>> = Vec::new();
         for t in tuples {
@@ -283,8 +389,6 @@ impl Database {
             }
             rows.push(values);
         }
-
-        // ORDER BY
         if !sel.order_by.is_empty() {
             let order = sel.order_by.clone();
             let col_names2 = col_names.clone();
@@ -300,19 +404,14 @@ impl Database {
                 std::cmp::Ordering::Equal
             });
         }
-
         if let Some(limit) = sel.limit {
             rows.truncate(limit);
         }
-
-        // projection
-        let mut out_cols = Vec::new();
-        let mut out_rows = Vec::new();
         let expand_star = sel.items.iter().any(|i| matches!(i, SelectItem::Wildcard));
-        let projected_names: Vec<(String, ExprOrStar)> = if expand_star {
+        let projected_names: Vec<(String, Expr)> = if expand_star {
             col_names
                 .iter()
-                .map(|c| (c.clone(), ExprOrStar::Expr(Expr::Identifier(c.clone()))))
+                .map(|c| (c.clone(), Expr::Identifier(c.clone())))
                 .collect()
         } else {
             sel.items
@@ -322,34 +421,27 @@ impl Database {
                     SelectItem::Wildcard => unreachable!(),
                     SelectItem::Expr { expr, alias } => (
                         alias.clone().unwrap_or_else(|| expr_name(expr, i)),
-                        ExprOrStar::Expr(expr.clone()),
+                        expr.clone(),
                     ),
                 })
                 .collect()
         };
-        out_cols = projected_names.iter().map(|(n, _)| n.clone()).collect();
+        let out_cols = projected_names.iter().map(|(n, _)| n.clone()).collect();
+        let mut out_rows = Vec::new();
         for row in &rows {
             let mut out = Vec::new();
             for (_, e) in &projected_names {
-                match e {
-                    ExprOrStar::Expr(expr) => out.push(eval_expr(expr, &col_names, row)?),
-                }
+                out.push(eval_expr(e, &col_names, row)?);
             }
             out_rows.push(out);
         }
-        let msg = format!("SELECT {}", out_rows.len());
         Ok(QueryResult {
             columns: out_cols,
             rows: out_rows,
             rows_affected: 0,
-            message: msg,
+            message: format!("SELECT {}", out_rows.len()),
         })
     }
-}
-
-#[derive(Clone)]
-enum ExprOrStar {
-    Expr(Expr),
 }
 
 fn ok_msg(msg: &str) -> QueryResult {
@@ -360,11 +452,9 @@ fn ok_msg(msg: &str) -> QueryResult {
         message: msg.into(),
     }
 }
-
 fn is_true(v: &Value) -> bool {
     matches!(v, Value::Bool(true))
 }
-
 fn expr_name(expr: &Expr, i: usize) -> String {
     match expr {
         Expr::Identifier(s) => s.clone(),
@@ -406,7 +496,7 @@ fn eval_expr(expr: &Expr, cols: &[String], row: &[Value]) -> Result<Value, Strin
                 .ok_or_else(|| format!("unknown column '{name}'"))?;
             Ok(row[idx].clone())
         }
-        Expr::Qualified { table: _, column } => {
+        Expr::Qualified { column, .. } => {
             let idx = cols
                 .iter()
                 .position(|c| c.eq_ignore_ascii_case(column))
@@ -508,6 +598,74 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+// WAL page-image payload helpers
+fn encode_page_payload_before_after(
+    table: &str,
+    before: &[u8; storage::PAGE_SIZE],
+    after: &[u8; storage::PAGE_SIZE],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let name = table.as_bytes();
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(before);
+    out.extend_from_slice(after);
+    out
+}
+fn decode_page_payload_before_after(
+    payload: &[u8],
+) -> Result<(String, [u8; storage::PAGE_SIZE], [u8; storage::PAGE_SIZE]), String> {
+    if payload.len() < 4 {
+        return Err("bad payload".into());
+    }
+    let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let mut off = 4;
+    if payload.len() < off + n + storage::PAGE_SIZE * 2 {
+        return Err("bad payload".into());
+    }
+    let table = String::from_utf8(payload[off..off + n].to_vec()).map_err(|_| "bad table name")?;
+    off += n;
+    let mut before = [0u8; storage::PAGE_SIZE];
+    before.copy_from_slice(&payload[off..off + storage::PAGE_SIZE]);
+    off += storage::PAGE_SIZE;
+    let mut after = [0u8; storage::PAGE_SIZE];
+    after.copy_from_slice(&payload[off..off + storage::PAGE_SIZE]);
+    Ok((table, before, after))
+}
+fn decode_page_payload(payload: &[u8]) -> Result<(String, [u8; storage::PAGE_SIZE]), String> {
+    let (t, b, a) = decode_page_payload_before_after(payload)?;
+    let _ = b;
+    Ok((t, a))
+}
+
+fn write_page_image(
+    heap: &HeapFile,
+    page_id: u32,
+    image: &[u8; storage::PAGE_SIZE],
+) -> Result<(), String> {
+    // Ensure file is large enough by touching pages through pool.
+    let count = heap.page_count();
+    if page_id >= count {
+        // extend by creating pages until page_id exists
+        while heap.page_count() <= page_id {
+            let mut g = heap
+                .pool()
+                .new_page(storage::PageType::Heap)
+                .map_err(|e| e.to_string())?;
+            // leave as empty page; will be overwritten below
+            let _ = g.page_id();
+        }
+    }
+    let mut guard = heap.pool().fetch_page(page_id).map_err(|e| e.to_string())?;
+    guard.write(|p| {
+        p.data = *image;
+        p.update_checksum();
+    });
+    drop(guard);
+    heap.pool().flush_page(page_id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +704,68 @@ mod tests {
                 vec![vec![Value::Int(1), Value::Text("hello".into())]]
             );
         }
+    }
+
+    #[test]
+    fn recovery_undoes_uncommitted_insert() {
+        let dir = tempdir().unwrap();
+        let fs = FaultFs::new(Default::default());
+        // create table and committed row
+        {
+            let mut db = Database::open(dir.path()).unwrap();
+            db.execute("CREATE TABLE t (id INT, v TEXT);").unwrap();
+            db.execute("INSERT INTO t VALUES (1, 'committed');")
+                .unwrap();
+        }
+        // manually append an uncommitted insert record to WAL and a page image change
+        // Simpler: simulate by writing WAL begin+heapinsert but no commit, then recover.
+        let wal = wal::WalManager::open(&fs, dir.path().join("wal.log")).unwrap();
+        let txn_id = 99u64;
+        let lsn1 = wal
+            .append(wal::WalRecord {
+                lsn: 0,
+                prev_lsn: 0,
+                txn_id,
+                rtype: wal::RecordType::Begin,
+                page_id: 0,
+                payload: vec![],
+                undo_next_lsn: 0,
+            })
+            .unwrap();
+        // fake heap insert payload for page 0 (use current page image as before/after but after has extra bytes)
+        // Easier to use the Database recovery path by constructing a real uncommitted mutation via low-level heap.
+        let heap = HeapFile::open(
+            &fs,
+            dir.path().join("t.heap"),
+            BufferPoolConfig { capacity: 64 },
+        )
+        .unwrap();
+        let (rid, before, after) = heap
+            .insert_with_images(
+                &serde_json::to_vec(&vec![Value::Int(2), Value::Text("ghost".into())]).unwrap(),
+            )
+            .unwrap();
+        let payload = super::encode_page_payload_before_after("t", &before, &after);
+        let _lsn2 = wal
+            .append(wal::WalRecord {
+                lsn: 0,
+                prev_lsn: lsn1,
+                txn_id,
+                rtype: wal::RecordType::HeapInsert,
+                page_id: rid.page_id,
+                payload,
+                undo_next_lsn: 0,
+            })
+            .unwrap();
+        wal.flush().unwrap();
+        heap.flush().unwrap(); // simulate crash where dirty page made it to disk but txn not committed
+
+        // reopen -> recovery should undo
+        let mut db = Database::open(dir.path()).unwrap();
+        let res = db.execute("SELECT id, v FROM t ORDER BY id;").unwrap();
+        assert_eq!(
+            res[0].rows,
+            vec![vec![Value::Int(1), Value::Text("committed".into())]]
+        );
     }
 }

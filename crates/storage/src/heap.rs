@@ -56,27 +56,38 @@ impl HeapFile {
     }
 
     pub fn insert(&self, tuple: &[u8]) -> StorageResult<Rid> {
-        // Try last page first (naive FSM). Scan from end.
+        self.insert_with_images(tuple).map(|(rid, _, _)| rid)
+    }
+
+    /// Insert and return (rid, before_image, after_image) for WAL logging.
+    pub fn insert_with_images(
+        &self,
+        tuple: &[u8],
+    ) -> StorageResult<(
+        Rid,
+        [u8; crate::page::PAGE_SIZE],
+        [u8; crate::page::PAGE_SIZE],
+    )> {
         let count = self.pool.page_count();
-        // try existing pages in reverse
         for page_id in (0..count).rev() {
             let mut guard = self.pool.fetch_page(page_id)?;
             let can_fit = guard.read(|p| p.free_space() >= tuple.len() + 4);
             if !can_fit {
                 continue;
             }
-            let res = guard.write(|p| p.insert_tuple(tuple));
+            let before = guard.read(|p| p.data);
+            let res = guard.write(|p| p.insert_tuple(tuple).map(|slot| (slot, p.data)));
             match res {
-                Ok(slot) => return Ok(Rid::new(page_id, slot)),
+                Ok((slot, after)) => return Ok((Rid::new(page_id, slot), before, after)),
                 Err(StorageError::PageFull { .. }) => continue,
                 Err(e) => return Err(e),
             }
         }
-        // allocate new page
         let mut guard = self.pool.new_page(PageType::Heap)?;
         let page_id = guard.page_id();
-        let slot = guard.write(|p| p.insert_tuple(tuple))?;
-        Ok(Rid::new(page_id, slot))
+        let before = guard.read(|p| p.data);
+        let (slot, after) = guard.write(|p| p.insert_tuple(tuple).map(|slot| (slot, p.data)))?;
+        Ok((Rid::new(page_id, slot), before, after))
     }
 
     pub fn get(&self, rid: Rid) -> StorageResult<Option<Vec<u8>>> {

@@ -13,6 +13,7 @@ storage.workspace = true
 catalog.workspace = true
 sql.workspace = true
 faultfs.workspace = true
+wal.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
