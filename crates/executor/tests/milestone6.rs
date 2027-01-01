@@ -49,6 +49,19 @@ fn group_by_having_basic() {
         .unwrap();
     db.execute("INSERT INTO orders VALUES (10,1,50),(11,1,20),(12,2,5);")
         .unwrap();
-    let grouped = db.execute("SELECT user_id, COUNT(*), SUM(amount) FROM orders GROUP BY user_id HAVING SUM(amount) > 10;").unwrap();
+    let grouped = db.execute("SELECT user_id, COUNT(*), SUM(amount) FROM orders GROUP BY user_id HAVING SUM(amount) > 10 ORDER BY user_id;").unwrap();
     assert_eq!(grouped[0].rows.len(), 1);
+}
+
+#[test]
+fn cte_non_recursive_basic() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("CREATE TABLE t (id INT, v INT);").unwrap();
+    db.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30);")
+        .unwrap();
+    let res = db
+        .execute("WITH x AS (SELECT id, v FROM t WHERE v > 10) SELECT id, v FROM x ORDER BY id;")
+        .unwrap();
+    assert_eq!(res[0].rows.len(), 2);
 }

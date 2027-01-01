@@ -64,7 +64,7 @@ impl Parser {
             TokenKind::Create => self.parse_create(),
             TokenKind::Drop => self.parse_drop(),
             TokenKind::Insert => self.parse_insert(),
-            TokenKind::Select => self.parse_select().map(Statement::Select),
+            TokenKind::Select | TokenKind::With => self.parse_select().map(Statement::Select),
             TokenKind::Begin => {
                 self.bump();
                 Ok(Statement::Begin(None))
@@ -232,6 +232,23 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<Select, String> {
+        let mut with = Vec::new();
+        if self.consume_if(TokenKind::With) {
+            loop {
+                let name = self.expect_ident()?;
+                self.expect(TokenKind::As)?;
+                self.expect(TokenKind::LParen)?;
+                let q = self.parse_select()?;
+                self.expect(TokenKind::RParen)?;
+                with.push(Cte {
+                    name,
+                    query: Box::new(q),
+                });
+                if !self.consume_if(TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect(TokenKind::Select)?;
         let mut items = Vec::new();
         loop {
@@ -303,7 +320,7 @@ impl Parser {
             None
         };
         Ok(Select {
-            with: vec![],
+            with,
             items,
             from,
             where_clause,

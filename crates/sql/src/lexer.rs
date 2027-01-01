@@ -59,6 +59,7 @@ pub enum TokenKind {
     Having,
     Outer,
     To,
+    With,
     // symbols
     Star,
     Comma,
@@ -371,6 +372,7 @@ fn keyword_kind(s: &str) -> Option<TokenKind> {
         "HAVING" => TokenKind::Having,
         "OUTER" => TokenKind::Outer,
         "TO" => TokenKind::To,
+        "WITH" => TokenKind::With,
         "BEGIN" | "START" => TokenKind::Begin,
         "COMMIT" => TokenKind::Commit,
         "ROLLBACK" => TokenKind::Rollback,

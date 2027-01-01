@@ -470,6 +470,14 @@ impl Database {
     }
 
     fn exec_select(&self, sel: Select) -> Result<QueryResult, String> {
+        self.exec_select_with_ctes(sel, &HashMap::new())
+    }
+
+    fn exec_select_with_ctes(
+        &self,
+        sel: Select,
+        base_ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<QueryResult, String> {
         if sel.from.is_none() {
             let mut cols = Vec::new();
             let mut vals = Vec::new();
@@ -490,7 +498,12 @@ impl Database {
             });
         }
         let from = sel.from.as_ref().unwrap();
-        let (col_names, mut rows) = self.eval_from(from)?;
+        let mut ctes: HashMap<String, (Vec<String>, Vec<Vec<Value>>)> = base_ctes.clone();
+        for cte in &sel.with {
+            let res = self.exec_select_with_ctes(*cte.query.clone(), &ctes)?;
+            ctes.insert(cte.name.to_ascii_lowercase(), (res.columns, res.rows));
+        }
+        let (col_names, mut rows) = self.eval_from(from, &ctes)?;
 
         if let Some(where_expr) = &sel.where_clause {
             rows.retain(|row| {
@@ -555,6 +568,21 @@ impl Database {
                     }
                 }
                 out_rows.push(out);
+            }
+            if !sel.order_by.is_empty() {
+                let order = sel.order_by.clone();
+                let cols2 = out_cols.clone();
+                out_rows.sort_by(|a, b| {
+                    for ob in &order {
+                        let va = eval_expr(&ob.expr, &cols2, a).unwrap_or(Value::Null);
+                        let vb = eval_expr(&ob.expr, &cols2, b).unwrap_or(Value::Null);
+                        let ord = compare_values(&va, &vb);
+                        if ord != std::cmp::Ordering::Equal {
+                            return if ob.asc { ord } else { ord.reverse() };
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
             }
             if let Some(limit) = sel.limit {
                 out_rows.truncate(limit);
@@ -623,9 +651,16 @@ impl Database {
         })
     }
 
-    fn eval_from(&self, from: &FromItem) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+    fn eval_from(
+        &self,
+        from: &FromItem,
+        ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
         match from {
             FromItem::Table(t) => {
+                if let Some((cols, rows)) = ctes.get(&t.name.to_ascii_lowercase()) {
+                    return Ok((cols.clone(), rows.clone()));
+                }
                 let schema = self
                     .catalog
                     .get_table(&t.name)
@@ -667,8 +702,8 @@ impl Database {
                 join_type,
                 on,
             } => {
-                let (lcols, lrows) = self.eval_from(left)?;
-                let (rcols, rrows) = self.eval_from(right)?;
+                let (lcols, lrows) = self.eval_from(left, ctes)?;
+                let (rcols, rrows) = self.eval_from(right, ctes)?;
                 let mut cols = lcols.clone();
                 cols.extend(rcols.clone());
                 let mut out = Vec::new();
@@ -740,7 +775,7 @@ impl Database {
                 Ok((cols, out))
             }
             FromItem::Subquery { query, alias } => {
-                let res = self.exec_select(*query.clone())?;
+                let res = self.exec_select_with_ctes(*query.clone(), ctes)?;
                 let _ = alias;
                 Ok((res.columns, res.rows))
             }
