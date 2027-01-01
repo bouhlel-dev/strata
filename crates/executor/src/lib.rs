@@ -301,6 +301,8 @@ impl Database {
                     Statement::DropTable(d) => self.exec_drop(d),
                     Statement::Insert(i) => self.exec_insert(i),
                     Statement::Select(s) => self.exec_select(s),
+                    Statement::Delete(d) => self.exec_delete(d),
+                    Statement::Update(u) => self.exec_update(u),
                     _ => unreachable!(),
                 };
                 if implicit {
@@ -317,6 +319,129 @@ impl Database {
                 res
             }
         }
+    }
+
+    fn exec_delete(&mut self, d: Delete) -> Result<QueryResult, String> {
+        let schema = self
+            .catalog
+            .get_table(&d.table)
+            .cloned()
+            .ok_or_else(|| format!("table '{}' not found", d.table))?;
+        let heap = self
+            .heaps
+            .get(&d.table.to_ascii_lowercase())
+            .ok_or_else(|| "heap not found".to_string())?
+            .clone();
+        let txn_id = self
+            .active_txn
+            .as_ref()
+            .map(|t| t.id)
+            .unwrap_or(INVALID_TXN);
+        let snap = self.active_txn.as_ref().map(|t| t.snapshot.clone());
+        let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+        let tuples = heap.scan().map_err(|e| e.to_string())?;
+        let mut count = 0usize;
+        for tup in tuples {
+            let rv = decode_row(&tup.data)?;
+            if let Some(snap) = &snap {
+                if !self.row_visible(snap, txn_id, rv.xmin, rv.xmax) {
+                    continue;
+                }
+            } else if !self.row_visible_no_txn(rv.xmin, rv.xmax) {
+                continue;
+            }
+            if let Some(where_expr) = &d.where_clause {
+                let v = eval_expr(where_expr, &col_names, &rv.values)?;
+                if !is_true(&v) {
+                    continue;
+                }
+            }
+            if tup.data.len() >= 18 && &tup.data[0..2] == b"MV" {
+                let mut new_bytes = tup.data.clone();
+                new_bytes[10..18].copy_from_slice(&txn_id.to_le_bytes());
+                heap.update_in_place(tup.rid, &new_bytes)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                // legacy row: physical delete as fallback
+                heap.delete(tup.rid).map_err(|e| e.to_string())?;
+            }
+            count += 1;
+        }
+        heap.flush().map_err(|e| e.to_string())?;
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: count,
+            message: format!("DELETE {count}"),
+        })
+    }
+
+    fn exec_update(&mut self, u: Update) -> Result<QueryResult, String> {
+        let schema = self
+            .catalog
+            .get_table(&u.table)
+            .cloned()
+            .ok_or_else(|| format!("table '{}' not found", u.table))?;
+        let heap = self
+            .heaps
+            .get(&u.table.to_ascii_lowercase())
+            .ok_or_else(|| "heap not found".to_string())?
+            .clone();
+        let txn_id = self
+            .active_txn
+            .as_ref()
+            .map(|t| t.id)
+            .unwrap_or(INVALID_TXN);
+        let snap = self.active_txn.as_ref().map(|t| t.snapshot.clone());
+        let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+        let tuples = heap.scan().map_err(|e| e.to_string())?;
+        let mut count = 0usize;
+        for tup in tuples {
+            let rv = decode_row(&tup.data)?;
+            if let Some(snap) = &snap {
+                if !self.row_visible(snap, txn_id, rv.xmin, rv.xmax) {
+                    continue;
+                }
+            } else if !self.row_visible_no_txn(rv.xmin, rv.xmax) {
+                continue;
+            }
+            if let Some(where_expr) = &u.where_clause {
+                let v = eval_expr(where_expr, &col_names, &rv.values)?;
+                if !is_true(&v) {
+                    continue;
+                }
+            }
+            let mut new_values = rv.values.clone();
+            for (col, expr) in &u.assignments {
+                let idx = schema
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(col))
+                    .ok_or_else(|| format!("column '{}' not found", col))?;
+                new_values[idx] = eval_expr(expr, &col_names, &rv.values)?;
+            }
+            // mark old as deleted by this txn
+            if tup.data.len() >= 18 && &tup.data[0..2] == b"MV" {
+                let mut old_bytes = tup.data.clone();
+                old_bytes[10..18].copy_from_slice(&txn_id.to_le_bytes());
+                heap.update_in_place(tup.rid, &old_bytes)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                heap.delete(tup.rid).map_err(|e| e.to_string())?;
+            }
+            // insert new version
+            let bytes = encode_row(txn_id, INVALID_TXN, &new_values)?;
+            let (_rid, _before, _after) =
+                heap.insert_with_images(&bytes).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+        heap.flush().map_err(|e| e.to_string())?;
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: count,
+            message: format!("UPDATE {count}"),
+        })
     }
 
     fn exec_create(&mut self, c: CreateTable) -> Result<QueryResult, String> {
@@ -1051,7 +1176,31 @@ fn eval_agg_expr(expr: &Expr, cols: &[String], rows: &[Vec<Value>]) -> Result<Va
         }
     }
 }
+fn encode_row(xmin: u64, xmax: u64, values: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(18);
+    out.extend_from_slice(b"MV");
+    out.extend_from_slice(&xmin.to_le_bytes());
+    out.extend_from_slice(&xmax.to_le_bytes());
+    let v = serde_json::to_vec(values).map_err(|e| e.to_string())?;
+    out.extend_from_slice(&v);
+    Ok(out)
+}
+
 fn decode_row(bytes: &[u8]) -> Result<RowVersion, String> {
+    if bytes.len() >= 18 && &bytes[0..2] == b"MV" {
+        let xmin = u64::from_le_bytes(
+            bytes[2..10]
+                .try_into()
+                .map_err(|_| "bad xmin".to_string())?,
+        );
+        let xmax = u64::from_le_bytes(
+            bytes[10..18]
+                .try_into()
+                .map_err(|_| "bad xmax".to_string())?,
+        );
+        let values: Vec<Value> = serde_json::from_slice(&bytes[18..]).map_err(|e| e.to_string())?;
+        return Ok(RowVersion { xmin, xmax, values });
+    }
     if let Ok(rv) = serde_json::from_slice::<RowVersion>(bytes) {
         return Ok(rv);
     }

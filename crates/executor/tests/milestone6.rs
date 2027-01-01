@@ -65,3 +65,21 @@ fn cte_non_recursive_basic() {
         .unwrap();
     assert_eq!(res[0].rows.len(), 2);
 }
+
+#[test]
+fn delete_and_update_mvcc_basic() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("CREATE TABLE t (id INT, v INT);").unwrap();
+    db.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30);")
+        .unwrap();
+    let del = db.execute("DELETE FROM t WHERE id = 2;").unwrap();
+    assert_eq!(del[0].rows_affected, 1);
+    let after_del = db.execute("SELECT id, v FROM t ORDER BY id;").unwrap();
+    assert_eq!(after_del[0].rows.len(), 2);
+
+    let upd = db.execute("UPDATE t SET v = 99 WHERE id = 3;").unwrap();
+    assert_eq!(upd[0].rows_affected, 1);
+    let after_upd = db.execute("SELECT id, v FROM t ORDER BY id;").unwrap();
+    assert_eq!(after_upd[0].rows.len(), 2);
+}

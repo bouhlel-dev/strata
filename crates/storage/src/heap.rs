@@ -115,6 +115,14 @@ impl HeapFile {
         }
     }
 
+    /// Update tuple bytes in place; errors if page cannot fit (no relocate).
+    pub fn update_in_place(&self, rid: Rid, new_tuple: &[u8]) -> StorageResult<()> {
+        let mut guard = self.pool.fetch_page(rid.page_id)?;
+        let slot = guard.write(|p| p.update_tuple(rid.slot, new_tuple))?;
+        debug_assert_eq!(slot, rid.slot);
+        Ok(())
+    }
+
     pub fn scan(&self) -> StorageResult<Vec<HeapTuple>> {
         let mut out = Vec::new();
         let count = self.pool.page_count();

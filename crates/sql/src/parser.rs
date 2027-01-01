@@ -64,6 +64,8 @@ impl Parser {
             TokenKind::Create => self.parse_create(),
             TokenKind::Drop => self.parse_drop(),
             TokenKind::Insert => self.parse_insert(),
+            TokenKind::Delete => self.parse_delete(),
+            TokenKind::Update => self.parse_update(),
             TokenKind::Select | TokenKind::With => self.parse_select().map(Statement::Select),
             TokenKind::Begin => {
                 self.bump();
@@ -194,6 +196,47 @@ impl Parser {
         };
         let name = self.expect_ident()?;
         Ok(Statement::DropTable(DropTable { name, if_exists }))
+    }
+
+    fn parse_delete(&mut self) -> Result<Statement, String> {
+        self.expect(TokenKind::Delete)?;
+        self.expect(TokenKind::From)?;
+        let table = self.expect_ident()?;
+        let where_clause = if self.consume_if(TokenKind::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Statement::Delete(Delete {
+            table,
+            where_clause,
+        }))
+    }
+
+    fn parse_update(&mut self) -> Result<Statement, String> {
+        self.expect(TokenKind::Update)?;
+        let table = self.expect_ident()?;
+        self.expect(TokenKind::Set)?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            self.expect(TokenKind::Eq)?;
+            let expr = self.parse_expr()?;
+            assignments.push((col, expr));
+            if !self.consume_if(TokenKind::Comma) {
+                break;
+            }
+        }
+        let where_clause = if self.consume_if(TokenKind::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Statement::Update(Update {
+            table,
+            assignments,
+            where_clause,
+        }))
     }
 
     fn parse_insert(&mut self) -> Result<Statement, String> {

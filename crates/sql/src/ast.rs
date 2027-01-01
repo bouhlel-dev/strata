@@ -4,6 +4,8 @@ pub enum Statement {
     DropTable(DropTable),
     Insert(Insert),
     Select(Select),
+    Delete(Delete),
+    Update(Update),
     Begin(Option<String>),
     Commit,
     Rollback(Option<String>),
@@ -47,6 +49,19 @@ pub struct Insert {
     pub table: String,
     pub columns: Option<Vec<String>>,
     pub values: Vec<Vec<Expr>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delete {
+    pub table: String,
+    pub where_clause: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
+    pub table: String,
+    pub assignments: Vec<(String, Expr)>,
+    pub where_clause: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
