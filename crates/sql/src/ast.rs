@@ -131,6 +131,10 @@ pub enum Expr {
         right: Box<Expr>,
     },
     Paren(Box<Expr>),
+    FunctionCall {
+        name: String,
+        args: Vec<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

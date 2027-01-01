@@ -436,11 +436,12 @@ impl Database {
             if let Some(limit) = sel.limit {
                 out_rows.truncate(limit);
             }
+            let n = out_rows.len();
             return Ok(QueryResult {
                 columns: out_cols,
                 rows: out_rows,
                 rows_affected: 0,
-                message: format!("SELECT {}", out_rows.len()),
+                message: format!("SELECT {}", n),
             });
         }
 
@@ -490,11 +491,12 @@ impl Database {
             }
             out_rows.push(out);
         }
+        let n = out_rows.len();
         Ok(QueryResult {
             columns: out_cols,
             rows: out_rows,
             rows_affected: 0,
-            message: format!("SELECT {}", out_rows.len()),
+            message: format!("SELECT {}", n),
         })
     }
 
@@ -683,6 +685,27 @@ fn eval_expr(expr: &Expr, cols: &[String], row: &[Value]) -> Result<Value, Strin
             let l = eval_expr(left, cols, row)?;
             let r = eval_expr(right, cols, row)?;
             eval_binary(l, op, r)
+        }
+        Expr::FunctionCall { name, args } => {
+            let uname = name.to_ascii_uppercase();
+            if uname == "LOWER" {
+                if let Some(Value::Text(t)) =
+                    args.first().map(|a| eval_expr(a, cols, row)).transpose()?
+                {
+                    return Ok(Value::Text(t.to_lowercase()));
+                }
+            }
+            if uname == "UPPER" {
+                if let Some(Value::Text(t)) =
+                    args.first().map(|a| eval_expr(a, cols, row)).transpose()?
+                {
+                    return Ok(Value::Text(t.to_uppercase()));
+                }
+            }
+            if let Some(first) = Some(row) {
+                let _ = first;
+            }
+            Err(format!("unsupported function {}", name))
         }
     }
 }

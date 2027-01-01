@@ -31,12 +31,16 @@ fn checksum_detects_torn_page_write() {
     std::fs::write(&path, &raw).unwrap();
 
     let pool2 = Arc::new(BufferPool::open(&fs, &path, BufferPoolConfig { capacity: 2 }).unwrap());
-    let err = pool2.fetch_page(id).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("checksum") || msg.contains("Corrupt"),
-        "unexpected: {msg}"
-    );
+    match pool2.fetch_page(id) {
+        Ok(_) => panic!("expected checksum/corrupt-page error"),
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("checksum") || msg.contains("Corrupt"),
+                "unexpected: {msg}"
+            );
+        }
+    }
 }
 
 #[test]

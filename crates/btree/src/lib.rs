@@ -148,7 +148,7 @@ impl BTree {
                 self.insert_into_leaf(page_id, key, value)
             }
             PageType::BTreeInternal => {
-                let child = page.read(|p| find_internal_child(p, key))?;
+                let child = page.read(|p| find_internal_child(p, key));
                 drop(page);
                 if let Some((split_key, right_child)) = self.insert_recursive(child, key, value)? {
                     self.insert_into_internal(page_id, &split_key, right_child)
@@ -322,7 +322,7 @@ impl BTree {
             match ptype {
                 PageType::BTreeLeaf => return Ok(page_id),
                 PageType::BTreeInternal => {
-                    page_id = page.read(|p| find_internal_child(p, key))?;
+                    page_id = page.read(|p| find_internal_child(p, key));
                 }
                 _ => {
                     return Err(StorageError::CorruptPage {
@@ -414,6 +414,9 @@ fn get_u32_at(p: &Page, off: usize) -> u32 {
 }
 fn set_u32_at(p: &mut Page, off: usize, v: u32) {
     p.data[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn set_u8_at(p: &mut Page, off: usize, v: u8) {
+    p.data[off] = v;
 }
 
 fn encode_leaf(kv: &KeyValue) -> Vec<u8> {
