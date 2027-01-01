@@ -75,7 +75,18 @@ impl Parser {
             }
             TokenKind::Rollback => {
                 self.bump();
-                Ok(Statement::Rollback(None))
+                if self.consume_if(TokenKind::To) {
+                    if matches!(self.peek().kind, TokenKind::Savepoint)
+                        || (matches!(self.peek().kind, TokenKind::Ident)
+                            && self.peek().lexeme.eq_ignore_ascii_case("SAVEPOINT"))
+                    {
+                        self.bump();
+                    }
+                    let name = self.expect_ident()?;
+                    Ok(Statement::Rollback(Some(name)))
+                } else {
+                    Ok(Statement::Rollback(None))
+                }
             }
             TokenKind::Savepoint => {
                 self.bump();
@@ -84,6 +95,12 @@ impl Parser {
             }
             TokenKind::Release => {
                 self.bump();
+                if matches!(self.peek().kind, TokenKind::Savepoint)
+                    || (matches!(self.peek().kind, TokenKind::Ident)
+                        && self.peek().lexeme.eq_ignore_ascii_case("SAVEPOINT"))
+                {
+                    self.bump();
+                }
                 let name = self.expect_ident()?;
                 Ok(Statement::ReleaseSavepoint(name))
             }

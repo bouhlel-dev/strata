@@ -40,3 +40,15 @@ fn mvcc_rollback_hides_uncommitted_rows() {
         "rolled back row must not be visible"
     );
 }
+
+#[test]
+fn group_by_having_basic() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("CREATE TABLE orders (id INT, user_id INT, amount INT);")
+        .unwrap();
+    db.execute("INSERT INTO orders VALUES (10,1,50),(11,1,20),(12,2,5);")
+        .unwrap();
+    let grouped = db.execute("SELECT user_id, COUNT(*), SUM(amount) FROM orders GROUP BY user_id HAVING SUM(amount) > 10;").unwrap();
+    assert_eq!(grouped[0].rows.len(), 1);
+}

@@ -535,6 +535,12 @@ impl Database {
             }
             let mut out_rows = Vec::new();
             for (_key, grows) in groups.iter() {
+                if let Some(having) = &sel.having {
+                    let hv = eval_agg_expr(having, &col_names, grows)?;
+                    if !is_true(&hv) {
+                        continue;
+                    }
+                }
                 let mut out = Vec::new();
                 for item in &sel.items {
                     match item {
