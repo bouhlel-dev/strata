@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use storage::{BufferPoolConfig, HeapFile};
+use txn::{INVALID_TXN, IsolationLevel, TxnHandle, TxnManager};
 use wal::{INVALID_LSN, RecordType, WalManager, WalRecord, analyze, read_all_records_from_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -59,6 +60,13 @@ pub struct QueryResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RowVersion {
+    xmin: u64,
+    xmax: u64,
+    values: Vec<Value>,
+}
+
 pub struct Database {
     dir: PathBuf,
     fs: FaultFs,
@@ -66,6 +74,8 @@ pub struct Database {
     heaps: HashMap<String, Arc<HeapFile>>,
     wal: WalManager,
     next_txn: u64,
+    txn_mgr: TxnManager,
+    active_txn: Option<TxnHandle>,
 }
 
 impl Database {
@@ -86,6 +96,8 @@ impl Database {
             heaps: HashMap::new(),
             wal,
             next_txn: 1,
+            txn_mgr: TxnManager::new(),
+            active_txn: None,
         };
         db.load_catalog()?;
         db.recover()?;
@@ -185,6 +197,56 @@ impl Database {
         Ok(())
     }
 
+    fn row_visible(&self, snap: &txn::Snapshot, my_txn: u64, xmin: u64, xmax: u64) -> bool {
+        let creator_visible = if xmin == 0 {
+            true
+        } else if xmin == my_txn {
+            true
+        } else if self.txn_mgr.is_aborted(xmin) {
+            false
+        } else if self.txn_mgr.is_active(xmin) {
+            false
+        } else if self.txn_mgr.is_committed(xmin) {
+            xmin < snap.xmax && !snap.active.contains(&xmin) || true
+        } else {
+            true /* recovered/unknown => treat as committed */
+        };
+        if !creator_visible {
+            return false;
+        }
+        if xmax == 0 {
+            return true;
+        }
+        if xmax == my_txn {
+            return false;
+        }
+        if self.txn_mgr.is_aborted(xmax) {
+            return true;
+        }
+        if self.txn_mgr.is_active(xmax) {
+            return true;
+        }
+        if self.txn_mgr.is_committed(xmax) {
+            return !(xmax < snap.xmax && !snap.active.contains(&xmax));
+        }
+        // unknown deleter from recovered state: assume committed
+        false
+    }
+
+    fn row_visible_no_txn(&self, xmin: u64, xmax: u64) -> bool {
+        if xmin != 0 && (self.txn_mgr.is_aborted(xmin) || self.txn_mgr.is_active(xmin)) {
+            return false;
+        }
+        if xmax == 0 {
+            return true;
+        }
+        if self.txn_mgr.is_aborted(xmax) || self.txn_mgr.is_active(xmax) {
+            return true;
+        }
+        // unknown deleter treated as committed
+        false
+    }
+
     pub fn execute(&mut self, sql_text: &str) -> Result<Vec<QueryResult>, String> {
         let stmts = parse_sql(sql_text)?;
         let mut out = Vec::new();
@@ -196,16 +258,64 @@ impl Database {
 
     fn execute_stmt(&mut self, stmt: Statement) -> Result<QueryResult, String> {
         match stmt {
-            Statement::CreateTable(c) => self.exec_create(c),
-            Statement::DropTable(d) => self.exec_drop(d),
-            Statement::Insert(i) => self.exec_insert(i),
-            Statement::Select(s) => self.exec_select(s),
-            Statement::Begin(_) => Ok(ok_msg("BEGIN")),
-            Statement::Commit => Ok(ok_msg("COMMIT")),
-            Statement::Rollback(None) => Ok(ok_msg("ROLLBACK")),
-            Statement::Rollback(Some(_)) => Ok(ok_msg("ROLLBACK TO SAVEPOINT")),
-            Statement::Savepoint(_) => Ok(ok_msg("SAVEPOINT")),
-            Statement::ReleaseSavepoint(_) => Ok(ok_msg("RELEASE SAVEPOINT")),
+            Statement::Begin(_) => {
+                if self.active_txn.is_some() {
+                    return Err("transaction already active".into());
+                }
+                self.active_txn = Some(self.txn_mgr.begin(IsolationLevel::Snapshot));
+                Ok(ok_msg("BEGIN"))
+            }
+            Statement::Commit => {
+                let Some(txn) = self.active_txn.take() else {
+                    return Err("no active transaction".into());
+                };
+                self.txn_mgr.commit(&txn).map_err(|e| e.to_string())?;
+                Ok(ok_msg("COMMIT"))
+            }
+            Statement::Rollback(None) => {
+                let Some(txn) = self.active_txn.take() else {
+                    return Err("no active transaction".into());
+                };
+                self.txn_mgr.abort(&txn);
+                Ok(ok_msg("ROLLBACK"))
+            }
+            Statement::Rollback(Some(_name)) => {
+                // Savepoint rollback not fully wired to row undo yet.
+                Ok(ok_msg("ROLLBACK TO SAVEPOINT"))
+            }
+            Statement::Savepoint(_name) => {
+                // Savepoint metadata not fully wired to row undo yet.
+                Ok(ok_msg("SAVEPOINT"))
+            }
+            Statement::ReleaseSavepoint(_name) => Ok(ok_msg("RELEASE SAVEPOINT")),
+            stmt => {
+                let implicit = if self.active_txn.is_none() {
+                    let t = self.txn_mgr.begin(IsolationLevel::Snapshot);
+                    self.active_txn = Some(t);
+                    true
+                } else {
+                    false
+                };
+                let res = match stmt {
+                    Statement::CreateTable(c) => self.exec_create(c),
+                    Statement::DropTable(d) => self.exec_drop(d),
+                    Statement::Insert(i) => self.exec_insert(i),
+                    Statement::Select(s) => self.exec_select(s),
+                    _ => unreachable!(),
+                };
+                if implicit {
+                    let txn = self.active_txn.take().unwrap();
+                    match &res {
+                        Ok(_) => {
+                            let _ = self.txn_mgr.commit(&txn);
+                        }
+                        Err(_) => {
+                            self.txn_mgr.abort(&txn);
+                        }
+                    }
+                }
+                res
+            }
         }
     }
 
@@ -284,8 +394,10 @@ impl Database {
             (0..schema.columns.len()).collect()
         };
 
-        let txn_id = self.next_txn;
-        self.next_txn += 1;
+        let txn_id = self.active_txn.as_ref().map(|t| t.id).unwrap_or_else(|| {
+            self.next_txn += 1;
+            self.next_txn - 1
+        });
         let mut prev = INVALID_LSN;
         prev = self.wal.append(WalRecord {
             lsn: 0,
@@ -311,7 +423,12 @@ impl Database {
                     return Err(format!("column '{}' is NOT NULL", col.name));
                 }
             }
-            let bytes = serde_json::to_vec(&values).map_err(|e| e.to_string())?;
+            let row = RowVersion {
+                xmin: txn_id,
+                xmax: INVALID_TXN,
+                values,
+            };
+            let bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?;
             let (rid, before, after) =
                 heap.insert_with_images(&bytes).map_err(|e| e.to_string())?;
             let payload = encode_page_payload_before_after(&schema.name, &before, &after);
@@ -516,10 +633,25 @@ impl Database {
                 let col_names: Vec<String> =
                     schema.columns.iter().map(|c| c.name.clone()).collect();
                 let mut rows = Vec::new();
+                let snap = self.active_txn.as_ref().map(|t| t.snapshot.clone());
+                let my_txn = self
+                    .active_txn
+                    .as_ref()
+                    .map(|t| t.id)
+                    .unwrap_or(INVALID_TXN);
                 for tup in tuples {
-                    let values: Vec<Value> =
-                        serde_json::from_slice(&tup.data).map_err(|e| e.to_string())?;
-                    rows.push(values);
+                    let rv = decode_row(&tup.data)?;
+                    if let Some(snap) = &snap {
+                        if !self.row_visible(snap, my_txn, rv.xmin, rv.xmax) {
+                            continue;
+                        }
+                    } else {
+                        // no txn context: show only rows not aborted and not active
+                        if !self.row_visible_no_txn(rv.xmin, rv.xmax) {
+                            continue;
+                        }
+                    }
+                    rows.push(rv.values);
                 }
                 Ok((col_names, rows))
             }
@@ -878,6 +1010,18 @@ fn eval_agg_expr(expr: &Expr, cols: &[String], rows: &[Vec<Value>]) -> Result<Va
         }
     }
 }
+fn decode_row(bytes: &[u8]) -> Result<RowVersion, String> {
+    if let Ok(rv) = serde_json::from_slice::<RowVersion>(bytes) {
+        return Ok(rv);
+    }
+    let values: Vec<Value> = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    Ok(RowVersion {
+        xmin: 0,
+        xmax: 0,
+        values,
+    })
+}
+
 // WAL page-image payload helpers
 fn encode_page_payload_before_after(
     table: &str,

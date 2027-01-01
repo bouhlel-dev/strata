@@ -268,6 +268,25 @@ impl TxnManager {
 
     pub fn release_savepoint(&self, _txn: &TxnHandle, _sp: &Savepoint) {}
 
+    pub fn committed_set(&self) -> HashSet<TxnId> {
+        self.inner.lock().committed.clone()
+    }
+
+    pub fn is_committed(&self, txn_id: TxnId) -> bool {
+        self.inner.lock().committed.contains(&txn_id)
+    }
+
+    pub fn is_aborted(&self, txn_id: TxnId) -> bool {
+        self.inner.lock().aborted.contains(&txn_id)
+    }
+
+    pub fn is_active(&self, txn_id: TxnId) -> bool {
+        matches!(
+            self.inner.lock().txns.get(&txn_id).map(|t| t.state),
+            Some(TxnState::Active)
+        )
+    }
+
     pub fn rollback_to_savepoint(&self, txn: &TxnHandle, sp: &Savepoint) {
         let mut inner = self.inner.lock();
         inner
