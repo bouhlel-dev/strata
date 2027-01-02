@@ -275,6 +275,43 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<Select, String> {
+        let mut sel = self.parse_select_core()?;
+        loop {
+            let op = if self.consume_if(TokenKind::Union) {
+                SetOperator::Union
+            } else if self.consume_if(TokenKind::Intersect) {
+                SetOperator::Intersect
+            } else if self.consume_if(TokenKind::Except) {
+                SetOperator::Except
+            } else {
+                break;
+            };
+            let all = if self.consume_if(TokenKind::All) {
+                true
+            } else {
+                self.consume_if(TokenKind::Distinct);
+                false
+            };
+            let mut query = if self.consume_if(TokenKind::LParen) {
+                let q = self.parse_select()?;
+                self.expect(TokenKind::RParen)?;
+                q
+            } else {
+                self.parse_select_core()?
+            };
+            // Trailing ORDER BY / LIMIT belongs to the whole set operation.
+            sel.order_by = std::mem::take(&mut query.order_by);
+            sel.limit = query.limit.take();
+            sel.set_ops.push(SetOperand {
+                op,
+                all,
+                query: Box::new(query),
+            });
+        }
+        Ok(sel)
+    }
+
+    fn parse_select_core(&mut self) -> Result<Select, String> {
         let mut with = Vec::new();
         if self.consume_if(TokenKind::With) {
             loop {
@@ -371,6 +408,7 @@ impl Parser {
             having,
             order_by,
             limit,
+            set_ops: Vec::new(),
         })
     }
 

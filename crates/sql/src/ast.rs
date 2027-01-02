@@ -74,6 +74,21 @@ pub struct Select {
     pub having: Option<Expr>,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<usize>,
+    pub set_ops: Vec<SetOperand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperator {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOperand {
+    pub op: SetOperator,
+    pub all: bool,
+    pub query: Box<Select>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
