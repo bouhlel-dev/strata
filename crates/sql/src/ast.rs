@@ -67,6 +67,7 @@ pub struct Update {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
     pub with: Vec<Cte>,
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub from: Option<FromItem>,
     pub where_clause: Option<Expr>,
@@ -74,6 +75,7 @@ pub struct Select {
     pub having: Option<Expr>,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
     pub set_ops: Vec<SetOperand>,
 }
 
@@ -184,6 +186,11 @@ pub enum Expr {
         expr: Box<Expr>,
         pattern: Box<Expr>,
         negated: bool,
+    },
+    Case {
+        operand: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
     },
 }
 

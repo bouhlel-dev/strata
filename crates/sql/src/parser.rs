@@ -299,9 +299,10 @@ impl Parser {
             } else {
                 self.parse_select_core()?
             };
-            // Trailing ORDER BY / LIMIT belongs to the whole set operation.
+            // Trailing ORDER BY / LIMIT / OFFSET belongs to the whole set operation.
             sel.order_by = std::mem::take(&mut query.order_by);
             sel.limit = query.limit.take();
+            sel.offset = query.offset.take();
             sel.set_ops.push(SetOperand {
                 op,
                 all,
@@ -330,6 +331,7 @@ impl Parser {
             }
         }
         self.expect(TokenKind::Select)?;
+        let distinct = self.consume_if(TokenKind::Distinct);
         let mut items = Vec::new();
         loop {
             if self.consume_if(TokenKind::Star) {
@@ -399,8 +401,19 @@ impl Parser {
         } else {
             None
         };
+        let offset = if self.consume_if(TokenKind::Offset) {
+            let t = self.expect(TokenKind::Integer)?;
+            Some(
+                t.lexeme
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid offset at {}", t.pos))?,
+            )
+        } else {
+            None
+        };
         Ok(Select {
             with,
+            distinct,
             items,
             from,
             where_clause,
@@ -408,6 +421,7 @@ impl Parser {
             having,
             order_by,
             limit,
+            offset,
             set_ops: Vec::new(),
         })
     }
@@ -671,6 +685,35 @@ impl Parser {
     }
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let t = self.peek().clone();
+        if t.kind == TokenKind::Case {
+            self.bump();
+            let operand = if self.at(TokenKind::When) {
+                None
+            } else {
+                Some(Box::new(self.parse_expr()?))
+            };
+            let mut whens = Vec::new();
+            while self.consume_if(TokenKind::When) {
+                let cond = self.parse_expr()?;
+                self.expect(TokenKind::Then)?;
+                let result = self.parse_expr()?;
+                whens.push((cond, result));
+            }
+            if whens.is_empty() {
+                return Err("CASE requires at least one WHEN branch".into());
+            }
+            let else_expr = if self.consume_if(TokenKind::Else) {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect(TokenKind::End)?;
+            return Ok(Expr::Case {
+                operand,
+                whens,
+                else_expr,
+            });
+        }
         match t.kind {
             TokenKind::Integer => {
                 self.bump();
@@ -779,6 +822,24 @@ mod tests {
         assert!(matches!(parts[1], Expr::In { negated: false, .. }));
         assert!(matches!(parts[2], Expr::Between { negated: false, .. }));
         assert!(matches!(parts[3], Expr::Like { negated: false, .. }));
+    }
+
+    #[test]
+    fn parse_distinct_offset_case() {
+        let stmts = parse_sql(
+            "SELECT DISTINCT CASE WHEN x > 1 THEN 'big' ELSE 'small' END FROM t ORDER BY x LIMIT 5 OFFSET 2;",
+        )
+        .unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("expected select");
+        };
+        assert!(sel.distinct);
+        assert_eq!(sel.limit, Some(5));
+        assert_eq!(sel.offset, Some(2));
+        let SelectItem::Expr { expr, .. } = &sel.items[0] else {
+            panic!("expected expression");
+        };
+        assert!(matches!(expr, Expr::Case { whens, .. } if whens.len() == 1));
     }
 
     #[test]
