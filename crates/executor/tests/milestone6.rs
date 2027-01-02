@@ -85,6 +85,33 @@ fn delete_and_update_mvcc_basic() {
 }
 
 #[test]
+fn right_and_full_outer_join() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("CREATE TABLE l (id INT, lv TEXT);").unwrap();
+    db.execute("CREATE TABLE r (id INT, rv TEXT);").unwrap();
+    db.execute("INSERT INTO l VALUES (1, 'a'), (2, 'b');")
+        .unwrap();
+    db.execute("INSERT INTO r VALUES (2, 'B'), (3, 'C');")
+        .unwrap();
+
+    let right = db
+        .execute("SELECT l.id, r.id FROM l RIGHT JOIN r ON l.id = r.id;")
+        .unwrap();
+    assert_eq!(right[0].rows.len(), 2);
+    assert!(right[0].rows.contains(&vec![Value::Int(2), Value::Int(2)]));
+    assert!(right[0].rows.contains(&vec![Value::Null, Value::Int(3)]));
+
+    let full = db
+        .execute("SELECT l.id, r.id FROM l FULL OUTER JOIN r ON l.id = r.id ORDER BY l.id;")
+        .unwrap();
+    assert_eq!(full[0].rows.len(), 3);
+    assert!(full[0].rows.contains(&vec![Value::Int(1), Value::Null]));
+    assert!(full[0].rows.contains(&vec![Value::Int(2), Value::Int(2)]));
+    assert!(full[0].rows.contains(&vec![Value::Null, Value::Int(3)]));
+}
+
+#[test]
 fn predicates_is_null_in_between_like() {
     let dir = tempdir().unwrap();
     let mut db = Database::open(dir.path()).unwrap();
