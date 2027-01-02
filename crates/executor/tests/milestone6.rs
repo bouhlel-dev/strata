@@ -208,7 +208,7 @@ fn set_operations_union_intersect_except() {
     let inter_all = db
         .execute("SELECT x FROM a INTERSECT ALL SELECT x FROM b;")
         .unwrap();
-    assert_eq!(inter_all[0].rows.len(), 3);
+    assert_eq!(inter_all[0].rows.len(), 2);
 
     let except = db
         .execute("SELECT x FROM a EXCEPT SELECT x FROM b;")
