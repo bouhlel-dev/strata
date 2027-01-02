@@ -49,8 +49,9 @@ versions, savepoint/txn SQL parsing, joins, aggregates, CTEs, set operations,
 - Legacy JSON-encoded rows (`RowVersion` JSON or plain `Vec<Value>` JSON) are still
   decoded with `xmin = xmax = 0` for compatibility with earlier on-disk data.
 - Executor visibility uses `TxnManager` commit/abort/active state plus the active
-  transaction's snapshot; values from unknown/recovered transaction ids are treated
-  as committed (no persistent transaction status table yet).
+  transaction's snapshot. On open, WAL transaction ids seed `TxnManager::with_next_txn`
+  so ids are never reused across restarts, and commit/abort outcomes are restored
+  from WAL records.
 
 ## WAL and recovery
 
@@ -62,10 +63,13 @@ versions, savepoint/txn SQL parsing, joins, aggregates, CTEs, set operations,
 - Executor WAL transaction id equals the `TxnManager` transaction id. `BEGIN` appends
   `Begin`; DML appends page-image records and stamps the page LSN; `COMMIT`/`ROLLBACK`
   append `Commit`/`Abort` and flush WAL before flushing heaps (WAL-before-data).
-- Recovery (`Database::recover`): `analyze` identifies winner and loser txns;
-  REDO applies after-images of committed txns in LSN order; UNDO applies before-images
-  of losers in reverse LSN order. Checkpoints and CLRs are defined in `wal` but not
-  emitted by the executor yet.
+- Recovery (`Database::recover`): `analyze` identifies winner and loser (still-active)
+  txns; REDO replays all page-image records (including CLRs) in LSN order to
+  reconstruct the durable page state, then UNDO applies before-images of active
+  losers in reverse LSN order. Explicit `ROLLBACK` physically restores before-images
+  and logs `Clr` compensation records before writing `Abort`, so crash replay
+  reproduces the rolled-back state. Checkpoints are defined in `wal` but not emitted
+  by the executor yet.
 
 ## Known limitations
 
@@ -75,11 +79,10 @@ versions, savepoint/txn SQL parsing, joins, aggregates, CTEs, set operations,
   savepoint is idempotent).
 - `DELETE`/`UPDATE` perform a first-updater-wins check against `xmax` committed or
   active after the transaction's snapshot (`check_write_conflict`).
-- No persistent transaction status table; abort/commit state is in-memory across restarts.
-- Qualified column names (`a.id` vs `b.id`) are resolved by column name only, not by
-  table alias; correlated subqueries, recursive CTEs, window functions, and SQL
-  constraints (beyond `NOT NULL` checks on insert and declared `PRIMARY KEY`) are
-  not implemented.
+- Qualified column names (`a.id` vs `b.id`) resolve by table/alias in joins;
+  correlated subqueries, recursive CTEs, window functions, and SQL constraints
+  (beyond `NOT NULL` checks on insert and declared `PRIMARY KEY`) are not
+  implemented.
 - B+tree is not wired into the SQL executor; table scans are always heap scans.
 - No pgwire server, authentication, replication, backups, PITR, optimizer/statistics,
   EXPLAIN, or console/observability stack yet.
