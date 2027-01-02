@@ -1,17 +1,22 @@
-name: ci
+name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
-    runs-on: windows-latest
+  rust:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cargo test (milestones 1-5)
-        run: cargo test -p faultfs -p storage -p btree -p wal -p txn -p sql -p catalog -p executor
-      - name: Cargo fmt check
-        run: cargo fmt --all --check
-        continue-on-error: true
+        with:
+          components: rustfmt
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Build and test
+        run: cargo test --workspace
