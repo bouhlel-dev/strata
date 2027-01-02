@@ -73,7 +73,8 @@ versions, savepoint/txn SQL parsing, joins, aggregates, CTEs, set operations,
 - Savepoints undo page images back to the savepoint's LSN and log `Clr` compensation
   records so REDO replays the rolled-back state (repeated rollback to the same
   savepoint is idempotent).
-- No snapshot write-conflict detection / first-updater-wins enforcement.
+- `DELETE`/`UPDATE` perform a first-updater-wins check against `xmax` committed or
+  active after the transaction's snapshot (`check_write_conflict`).
 - No persistent transaction status table; abort/commit state is in-memory across restarts.
 - Qualified column names (`a.id` vs `b.id`) are resolved by column name only, not by
   table alias; correlated subqueries, recursive CTEs, window functions, and SQL
