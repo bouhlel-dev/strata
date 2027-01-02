@@ -17,7 +17,8 @@ listed here is unsupported.
 - `UPDATE name SET col = expr, ... [WHERE expr]`
 - `BEGIN` / `START`, `COMMIT`, `ROLLBACK [TO [SAVEPOINT] name]`,
   `SAVEPOINT name`, `RELEASE [SAVEPOINT] name`
-  - Savepoint rollback updates transaction state; row-level undo to a savepoint is not implemented.
+  - `ROLLBACK TO [SAVEPOINT] name` restores row changes made after the savepoint
+    via WAL page-image compensation; `RELEASE` removes the savepoint and later ones.
 
 ## SELECT details
 

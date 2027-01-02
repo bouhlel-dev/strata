@@ -70,7 +70,9 @@ versions, savepoint/txn SQL parsing, joins, aggregates, CTEs, set operations,
 ## Known limitations
 
 - Serializable isolation is strict 2PL as documented in `crates/txn`, not SSI.
-- Savepoints track transaction status only; row-level undo to a savepoint is not implemented.
+- Savepoints undo page images back to the savepoint's LSN and log `Clr` compensation
+  records so REDO replays the rolled-back state (repeated rollback to the same
+  savepoint is idempotent).
 - No snapshot write-conflict detection / first-updater-wins enforcement.
 - No persistent transaction status table; abort/commit state is in-memory across restarts.
 - Qualified column names (`a.id` vs `b.id`) are resolved by column name only, not by
