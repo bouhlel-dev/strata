@@ -1112,6 +1112,65 @@ fn eval_expr(expr: &Expr, cols: &[String], row: &[Value]) -> Result<Value, Strin
             let r = eval_expr(right, cols, row)?;
             eval_binary(l, op, r)
         }
+        Expr::IsNull { expr, negated } => {
+            let v = eval_expr(expr, cols, row)?;
+            Ok(Value::Bool(matches!(v, Value::Null) != *negated))
+        }
+        Expr::In {
+            expr,
+            values,
+            negated,
+        } => {
+            let target = eval_expr(expr, cols, row)?;
+            if matches!(target, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let mut has_null = false;
+            let mut found = false;
+            for e in values {
+                let v = eval_expr(e, cols, row)?;
+                if matches!(v, Value::Null) {
+                    has_null = true;
+                } else if compare_values(&target, &v) == std::cmp::Ordering::Equal {
+                    found = true;
+                }
+            }
+            if !found && has_null {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Bool(if *negated { !found } else { found }))
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let v = eval_expr(expr, cols, row)?;
+            let lo = eval_expr(low, cols, row)?;
+            let hi = eval_expr(high, cols, row)?;
+            if matches!(v, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let in_range = compare_values(&v, &lo) != std::cmp::Ordering::Less
+                && compare_values(&v, &hi) != std::cmp::Ordering::Greater;
+            Ok(Value::Bool(if *negated { !in_range } else { in_range }))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let v = eval_expr(expr, cols, row)?;
+            let p = eval_expr(pattern, cols, row)?;
+            match (v, p) {
+                (Value::Text(text), Value::Text(pat)) => {
+                    let matched = like_match(&text, &pat);
+                    Ok(Value::Bool(if *negated { !matched } else { matched }))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
         Expr::FunctionCall { name, args } => {
             let uname = name.to_ascii_uppercase();
             if uname == "LOWER" {
@@ -1304,6 +1363,30 @@ fn eval_agg_expr(expr: &Expr, cols: &[String], rows: &[Vec<Value>]) -> Result<Va
         }
     }
 }
+fn like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let mut prev = vec![false; p.len() + 1];
+    prev[0] = true;
+    for j in 1..=p.len() {
+        prev[j] = p[j - 1] == '%' && prev[j - 1];
+    }
+    for tc in &t {
+        let mut cur = vec![false; p.len() + 1];
+        for j in 1..=p.len() {
+            cur[j] = if p[j - 1] == '%' {
+                cur[j - 1] || prev[j]
+            } else if p[j - 1] == '_' || p[j - 1] == *tc {
+                prev[j - 1]
+            } else {
+                false
+            };
+        }
+        prev = cur;
+    }
+    prev[p.len()]
+}
+
 fn encode_row(xmin: u64, xmax: u64, values: &[Value]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(18);
     out.extend_from_slice(b"MV");
