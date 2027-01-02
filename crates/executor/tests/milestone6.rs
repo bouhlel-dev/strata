@@ -85,6 +85,67 @@ fn delete_and_update_mvcc_basic() {
 }
 
 #[test]
+fn predicates_is_null_in_between_like() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("CREATE TABLE people (id INT, name TEXT, age INT);")
+        .unwrap();
+    db.execute("INSERT INTO people VALUES (1, 'Alice', 30), (2, 'Bob', NULL), (3, 'Alicia', 45), (4, NULL, 20);")
+        .unwrap();
+
+    let not_null = db
+        .execute("SELECT id FROM people WHERE age IS NOT NULL ORDER BY id;")
+        .unwrap();
+    assert_eq!(not_null[0].rows.len(), 3);
+    let is_null = db
+        .execute("SELECT id FROM people WHERE age IS NULL;")
+        .unwrap();
+    assert_eq!(is_null[0].rows, vec![vec![Value::Int(2)]]);
+
+    let in_list = db
+        .execute("SELECT id FROM people WHERE id IN (1, 3) ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        in_list[0].rows,
+        vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
+    let not_in = db
+        .execute("SELECT id FROM people WHERE id NOT IN (1, 3) ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        not_in[0].rows,
+        vec![vec![Value::Int(2)], vec![Value::Int(4)]]
+    );
+
+    let between = db
+        .execute("SELECT id FROM people WHERE age BETWEEN 25 AND 40 ORDER BY id;")
+        .unwrap();
+    assert_eq!(between[0].rows, vec![vec![Value::Int(1)]]);
+    let not_between = db
+        .execute("SELECT id FROM people WHERE age NOT BETWEEN 25 AND 40 ORDER BY id;")
+        .unwrap();
+    assert_eq!(
+        not_between[0].rows,
+        vec![vec![Value::Int(3)], vec![Value::Int(4)]]
+    );
+
+    let like = db
+        .execute("SELECT id FROM people WHERE name LIKE 'Ali%' ORDER BY id;")
+        .unwrap();
+    assert_eq!(like[0].rows, vec![vec![Value::Int(1)], vec![Value::Int(3)]]);
+    let underscore = db
+        .execute("SELECT id FROM people WHERE name LIKE 'B_b';")
+        .unwrap();
+    assert_eq!(underscore[0].rows, vec![vec![Value::Int(2)]]);
+    let not_like = db
+        .execute(
+            "SELECT id FROM people WHERE name IS NOT NULL AND name NOT LIKE 'Ali%' ORDER BY id;",
+        )
+        .unwrap();
+    assert_eq!(not_like[0].rows, vec![vec![Value::Int(2)]]);
+}
+
+#[test]
 fn set_operations_union_intersect_except() {
     let dir = tempdir().unwrap();
     let mut db = Database::open(dir.path()).unwrap();
