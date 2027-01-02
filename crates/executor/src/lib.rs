@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use storage::{BufferPoolConfig, HeapFile};
-use txn::{INVALID_TXN, IsolationLevel, TxnHandle, TxnManager};
+use txn::{INVALID_TXN, IsolationLevel, Snapshot, TxnHandle, TxnManager};
 use wal::{INVALID_LSN, RecordType, WalManager, WalRecord, analyze, read_all_records_from_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -246,6 +246,25 @@ impl Database {
         }
         // unknown deleter from recovered state: assume committed
         false
+    }
+
+    /// First-updater-wins check: reject writes to rows modified after our snapshot
+    /// or currently being modified by another active transaction.
+    fn check_write_conflict(&self, snap: &Snapshot, my_txn: u64, xmax: u64) -> Result<(), String> {
+        if xmax == INVALID_TXN || xmax == my_txn {
+            return Ok(());
+        }
+        let after_snapshot = xmax >= snap.xmax || snap.active.contains(&xmax);
+        if !after_snapshot {
+            return Ok(());
+        }
+        if self.txn_mgr.is_committed(xmax) {
+            return Err("serialization failure: row modified after snapshot".into());
+        }
+        if self.txn_mgr.is_active(xmax) {
+            return Err("write conflict: row locked by another transaction".into());
+        }
+        Ok(())
     }
 
     fn row_visible_no_txn(&self, xmin: u64, xmax: u64) -> bool {
@@ -510,6 +529,9 @@ impl Database {
                     continue;
                 }
             }
+            if let Some(snap) = &snap {
+                self.check_write_conflict(snap, txn_id, rv.xmax)?;
+            }
             if tup.data.len() >= 18 && &tup.data[0..2] == b"MV" {
                 let mut new_bytes = tup.data.clone();
                 new_bytes[10..18].copy_from_slice(&txn_id.to_le_bytes());
@@ -578,6 +600,9 @@ impl Database {
                 if !is_true(&v) {
                     continue;
                 }
+            }
+            if let Some(snap) = &snap {
+                self.check_write_conflict(snap, txn_id, rv.xmax)?;
             }
             let mut new_values = rv.values.clone();
             for (col, expr) in &u.assignments {
@@ -1655,6 +1680,27 @@ fn write_page_image(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn write_conflict_detection() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let snap = Snapshot {
+            xmin: 0,
+            xmax: 1,
+            active: Default::default(),
+        };
+        let t_other = db.txn_mgr.begin(IsolationLevel::Snapshot);
+        // Other txn is active: still visible, but writing conflicts.
+        assert!(db.check_write_conflict(&snap, 4, t_other.id).is_err());
+        db.txn_mgr.commit(&t_other).unwrap();
+        // Committed after snapshot: serialization failure.
+        assert!(db.check_write_conflict(&snap, 4, t_other.id).is_err());
+
+        // Same txn or no deleter: no conflict.
+        assert!(db.check_write_conflict(&snap, 4, INVALID_TXN).is_ok());
+        assert!(db.check_write_conflict(&snap, 4, 4).is_ok());
+    }
 
     #[test]
     fn end_to_end_create_insert_select() {
