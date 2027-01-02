@@ -73,9 +73,11 @@ pub struct Database {
     catalog: Catalog,
     heaps: HashMap<String, Arc<HeapFile>>,
     wal: WalManager,
-    next_txn: u64,
     txn_mgr: TxnManager,
     active_txn: Option<TxnHandle>,
+    wal_txn_id: u64,
+    wal_prev_lsn: u64,
+    wal_active: bool,
 }
 
 impl Database {
@@ -95,9 +97,11 @@ impl Database {
             catalog: Catalog::new(),
             heaps: HashMap::new(),
             wal,
-            next_txn: 1,
             txn_mgr: TxnManager::new(),
             active_txn: None,
+            wal_txn_id: 0,
+            wal_prev_lsn: INVALID_LSN,
+            wal_active: false,
         };
         db.load_catalog()?;
         db.recover()?;
@@ -157,7 +161,10 @@ impl Database {
         // REDO: apply after-images for committed txns in LSN order
         for r in &records {
             if winners.contains(&r.txn_id)
-                && matches!(r.rtype, RecordType::HeapInsert | RecordType::HeapUpdate)
+                && matches!(
+                    r.rtype,
+                    RecordType::HeapInsert | RecordType::HeapUpdate | RecordType::HeapDelete
+                )
             {
                 self.apply_after_image(r)?;
             }
@@ -247,6 +254,71 @@ impl Database {
         false
     }
 
+    fn wal_begin(&mut self, txn_id: u64) -> Result<(), String> {
+        if self.wal_active {
+            return Ok(());
+        }
+        self.wal_txn_id = txn_id;
+        self.wal_prev_lsn = INVALID_LSN;
+        self.wal_prev_lsn = self.wal.append(WalRecord {
+            lsn: 0,
+            prev_lsn: INVALID_LSN,
+            txn_id,
+            rtype: RecordType::Begin,
+            page_id: 0,
+            payload: vec![],
+            undo_next_lsn: 0,
+        })?;
+        self.wal_active = true;
+        Ok(())
+    }
+
+    fn wal_log_page(
+        &mut self,
+        table: &str,
+        page_id: u32,
+        rtype: RecordType,
+        before: &[u8; storage::PAGE_SIZE],
+        after: &[u8; storage::PAGE_SIZE],
+    ) -> Result<u64, String> {
+        let payload = encode_page_payload_before_after(table, before, after);
+        self.wal_prev_lsn = self.wal.append(WalRecord {
+            lsn: 0,
+            prev_lsn: self.wal_prev_lsn,
+            txn_id: self.wal_txn_id,
+            rtype,
+            page_id,
+            payload,
+            undo_next_lsn: 0,
+        })?;
+        Ok(self.wal_prev_lsn)
+    }
+
+    fn wal_end(&mut self, commit: bool) -> Result<(), String> {
+        if !self.wal_active {
+            return Ok(());
+        }
+        self.wal_prev_lsn = self.wal.append(WalRecord {
+            lsn: 0,
+            prev_lsn: self.wal_prev_lsn,
+            txn_id: self.wal_txn_id,
+            rtype: if commit {
+                RecordType::Commit
+            } else {
+                RecordType::Abort
+            },
+            page_id: 0,
+            payload: vec![],
+            undo_next_lsn: 0,
+        })?;
+        self.wal.flush()?; // WAL before data flush
+        for heap in self.heaps.values() {
+            heap.flush().map_err(|e| e.to_string())?;
+        }
+        self.wal_active = false;
+        Ok(())
+    }
+
     pub fn execute(&mut self, sql_text: &str) -> Result<Vec<QueryResult>, String> {
         let stmts = parse_sql(sql_text)?;
         let mut out = Vec::new();
@@ -262,13 +334,16 @@ impl Database {
                 if self.active_txn.is_some() {
                     return Err("transaction already active".into());
                 }
-                self.active_txn = Some(self.txn_mgr.begin(IsolationLevel::Snapshot));
+                let txn = self.txn_mgr.begin(IsolationLevel::Snapshot);
+                self.wal_begin(txn.id)?;
+                self.active_txn = Some(txn);
                 Ok(ok_msg("BEGIN"))
             }
             Statement::Commit => {
                 let Some(txn) = self.active_txn.take() else {
                     return Err("no active transaction".into());
                 };
+                self.wal_end(true)?;
                 self.txn_mgr.commit(&txn).map_err(|e| e.to_string())?;
                 Ok(ok_msg("COMMIT"))
             }
@@ -276,6 +351,7 @@ impl Database {
                 let Some(txn) = self.active_txn.take() else {
                     return Err("no active transaction".into());
                 };
+                self.wal_end(false)?;
                 self.txn_mgr.abort(&txn);
                 Ok(ok_msg("ROLLBACK"))
             }
@@ -291,6 +367,7 @@ impl Database {
             stmt => {
                 let implicit = if self.active_txn.is_none() {
                     let t = self.txn_mgr.begin(IsolationLevel::Snapshot);
+                    self.wal_begin(t.id)?;
                     self.active_txn = Some(t);
                     true
                 } else {
@@ -309,9 +386,11 @@ impl Database {
                     let txn = self.active_txn.take().unwrap();
                     match &res {
                         Ok(_) => {
+                            let _ = self.wal_end(true);
                             let _ = self.txn_mgr.commit(&txn);
                         }
                         Err(_) => {
+                            let _ = self.wal_end(false);
                             self.txn_mgr.abort(&txn);
                         }
                     }
@@ -332,11 +411,7 @@ impl Database {
             .get(&d.table.to_ascii_lowercase())
             .ok_or_else(|| "heap not found".to_string())?
             .clone();
-        let txn_id = self
-            .active_txn
-            .as_ref()
-            .map(|t| t.id)
-            .unwrap_or(INVALID_TXN);
+        let txn_id = self.wal_txn_id;
         let snap = self.active_txn.as_ref().map(|t| t.snapshot.clone());
         let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
         let tuples = heap.scan().map_err(|e| e.to_string())?;
@@ -359,15 +434,33 @@ impl Database {
             if tup.data.len() >= 18 && &tup.data[0..2] == b"MV" {
                 let mut new_bytes = tup.data.clone();
                 new_bytes[10..18].copy_from_slice(&txn_id.to_le_bytes());
-                heap.update_in_place(tup.rid, &new_bytes)
+                let (before, after) = heap
+                    .update_in_place_with_images(tup.rid, &new_bytes)
                     .map_err(|e| e.to_string())?;
+                let lsn = self.wal_log_page(
+                    &schema.name,
+                    tup.rid.page_id,
+                    RecordType::HeapUpdate,
+                    &before,
+                    &after,
+                )?;
+                self.set_page_lsn(&heap, tup.rid.page_id, lsn)?;
             } else {
                 // legacy row: physical delete as fallback
-                heap.delete(tup.rid).map_err(|e| e.to_string())?;
+                let (before, after) = heap
+                    .delete_with_images(tup.rid)
+                    .map_err(|e| e.to_string())?;
+                let lsn = self.wal_log_page(
+                    &schema.name,
+                    tup.rid.page_id,
+                    RecordType::HeapDelete,
+                    &before,
+                    &after,
+                )?;
+                self.set_page_lsn(&heap, tup.rid.page_id, lsn)?;
             }
             count += 1;
         }
-        heap.flush().map_err(|e| e.to_string())?;
         Ok(QueryResult {
             columns: vec![],
             rows: vec![],
@@ -387,11 +480,7 @@ impl Database {
             .get(&u.table.to_ascii_lowercase())
             .ok_or_else(|| "heap not found".to_string())?
             .clone();
-        let txn_id = self
-            .active_txn
-            .as_ref()
-            .map(|t| t.id)
-            .unwrap_or(INVALID_TXN);
+        let txn_id = self.wal_txn_id;
         let snap = self.active_txn.as_ref().map(|t| t.snapshot.clone());
         let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
         let tuples = heap.scan().map_err(|e| e.to_string())?;
@@ -424,24 +513,56 @@ impl Database {
             if tup.data.len() >= 18 && &tup.data[0..2] == b"MV" {
                 let mut old_bytes = tup.data.clone();
                 old_bytes[10..18].copy_from_slice(&txn_id.to_le_bytes());
-                heap.update_in_place(tup.rid, &old_bytes)
+                let (before, after) = heap
+                    .update_in_place_with_images(tup.rid, &old_bytes)
                     .map_err(|e| e.to_string())?;
+                let lsn = self.wal_log_page(
+                    &schema.name,
+                    tup.rid.page_id,
+                    RecordType::HeapUpdate,
+                    &before,
+                    &after,
+                )?;
+                self.set_page_lsn(&heap, tup.rid.page_id, lsn)?;
             } else {
-                heap.delete(tup.rid).map_err(|e| e.to_string())?;
+                let (before, after) = heap
+                    .delete_with_images(tup.rid)
+                    .map_err(|e| e.to_string())?;
+                let lsn = self.wal_log_page(
+                    &schema.name,
+                    tup.rid.page_id,
+                    RecordType::HeapDelete,
+                    &before,
+                    &after,
+                )?;
+                self.set_page_lsn(&heap, tup.rid.page_id, lsn)?;
             }
             // insert new version
             let bytes = encode_row(txn_id, INVALID_TXN, &new_values)?;
-            let (_rid, _before, _after) =
+            let (rid, before, after) =
                 heap.insert_with_images(&bytes).map_err(|e| e.to_string())?;
+            let lsn = self.wal_log_page(
+                &schema.name,
+                rid.page_id,
+                RecordType::HeapInsert,
+                &before,
+                &after,
+            )?;
+            self.set_page_lsn(&heap, rid.page_id, lsn)?;
             count += 1;
         }
-        heap.flush().map_err(|e| e.to_string())?;
         Ok(QueryResult {
             columns: vec![],
             rows: vec![],
             rows_affected: count,
             message: format!("UPDATE {count}"),
         })
+    }
+
+    fn set_page_lsn(&self, heap: &HeapFile, page_id: u32, lsn: u64) -> Result<(), String> {
+        let mut guard = heap.pool().fetch_page(page_id).map_err(|e| e.to_string())?;
+        guard.write(|p| p.set_lsn(lsn));
+        Ok(())
     }
 
     fn exec_create(&mut self, c: CreateTable) -> Result<QueryResult, String> {
@@ -519,21 +640,7 @@ impl Database {
             (0..schema.columns.len()).collect()
         };
 
-        let txn_id = self.active_txn.as_ref().map(|t| t.id).unwrap_or_else(|| {
-            self.next_txn += 1;
-            self.next_txn - 1
-        });
-        let mut prev = INVALID_LSN;
-        prev = self.wal.append(WalRecord {
-            lsn: 0,
-            prev_lsn: prev,
-            txn_id,
-            rtype: RecordType::Begin,
-            page_id: 0,
-            payload: vec![],
-            undo_next_lsn: 0,
-        })?;
-
+        let txn_id = self.wal_txn_id;
         let mut count = 0usize;
         for row_exprs in ins.values {
             if row_exprs.len() != col_indexes.len() {
@@ -548,44 +655,25 @@ impl Database {
                     return Err(format!("column '{}' is NOT NULL", col.name));
                 }
             }
-            let row = RowVersion {
-                xmin: txn_id,
-                xmax: INVALID_TXN,
-                values,
-            };
-            let bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?;
+            let bytes = encode_row(txn_id, INVALID_TXN, &values)?;
             let (rid, before, after) =
                 heap.insert_with_images(&bytes).map_err(|e| e.to_string())?;
-            let payload = encode_page_payload_before_after(&schema.name, &before, &after);
-            prev = self.wal.append(WalRecord {
-                lsn: 0,
-                prev_lsn: prev,
-                txn_id,
-                rtype: RecordType::HeapInsert,
-                page_id: rid.page_id,
-                payload,
-                undo_next_lsn: 0,
-            })?;
+            let lsn = self.wal_log_page(
+                &schema.name,
+                rid.page_id,
+                RecordType::HeapInsert,
+                &before,
+                &after,
+            )?;
             // set page lsn (best-effort; stored in page header)
             let mut guard = heap
                 .pool()
                 .fetch_page(rid.page_id)
                 .map_err(|e| e.to_string())?;
-            guard.write(|p| p.set_lsn(prev));
+            guard.write(|p| p.set_lsn(lsn));
             drop(guard);
             count += 1;
         }
-        let _commit = self.wal.append(WalRecord {
-            lsn: 0,
-            prev_lsn: prev,
-            txn_id,
-            rtype: RecordType::Commit,
-            page_id: 0,
-            payload: vec![],
-            undo_next_lsn: 0,
-        })?;
-        self.wal.flush()?; // WAL before data flush
-        heap.flush().map_err(|e| e.to_string())?;
         Ok(QueryResult {
             columns: vec![],
             rows: vec![],
@@ -1262,7 +1350,7 @@ fn write_page_image(
     if page_id >= count {
         // extend by creating pages until page_id exists
         while heap.page_count() <= page_id {
-            let mut g = heap
+            let g = heap
                 .pool()
                 .new_page(storage::PageType::Heap)
                 .map_err(|e| e.to_string())?;

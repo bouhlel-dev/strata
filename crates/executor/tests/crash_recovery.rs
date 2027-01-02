@@ -1,6 +1,5 @@
 use executor::{Database, Value};
 use faultfs::{FaultController, FaultFs};
-use std::sync::Arc;
 use storage::{BufferPoolConfig, HeapFile};
 use tempfile::tempdir;
 use wal::{RecordType, WalManager, WalRecord};
@@ -72,4 +71,74 @@ fn crash_harness_uncommitted_not_visible_after_reopen() {
         res[0].rows,
         vec![vec![Value::Int(1), Value::Text("committed".into())]]
     );
+}
+
+#[test]
+fn wal_logged_explicit_txn_commit_and_rollback() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = Database::open(dir.path()).unwrap();
+        db.execute("CREATE TABLE items (id INT, v INT);").unwrap();
+        db.execute("BEGIN;").unwrap();
+        db.execute("INSERT INTO items VALUES (1, 10), (2, 20);")
+            .unwrap();
+        db.execute("COMMIT;").unwrap();
+    }
+    // Reopen: committed inserts survive WAL recovery.
+    {
+        let mut db = Database::open(dir.path()).unwrap();
+        let res = db.execute("SELECT id, v FROM items ORDER BY id;").unwrap();
+        assert_eq!(
+            res[0].rows,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ]
+        );
+
+        // Rolled-back UPDATE and DELETE must not survive.
+        db.execute("BEGIN;").unwrap();
+        db.execute("UPDATE items SET v = 99 WHERE id = 1;").unwrap();
+        db.execute("DELETE FROM items WHERE id = 2;").unwrap();
+        db.execute("ROLLBACK;").unwrap();
+    }
+    {
+        let mut db = Database::open(dir.path()).unwrap();
+        let res = db.execute("SELECT id, v FROM items ORDER BY id;").unwrap();
+        assert_eq!(
+            res[0].rows,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ]
+        );
+
+        // Committed DELETE + UPDATE must survive replay.
+        db.execute("BEGIN;").unwrap();
+        db.execute("UPDATE items SET v = 42 WHERE id = 1;").unwrap();
+        db.execute("DELETE FROM items WHERE id = 2;").unwrap();
+        db.execute("COMMIT;").unwrap();
+    }
+    {
+        let mut db = Database::open(dir.path()).unwrap();
+        let res = db.execute("SELECT id, v FROM items ORDER BY id;").unwrap();
+        assert_eq!(res[0].rows, vec![vec![Value::Int(1), Value::Int(42)]]);
+    }
+}
+
+#[test]
+fn wal_records_emitted_for_dml() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = Database::open(dir.path()).unwrap();
+        db.execute("CREATE TABLE t (id INT, v INT);").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10);").unwrap();
+        db.execute("UPDATE t SET v = 20 WHERE id = 1;").unwrap();
+        db.execute("DELETE FROM t WHERE id = 1;").unwrap();
+    }
+    let records = wal::read_all_records_from_path(&dir.path().join("wal.log")).unwrap();
+    assert!(records.iter().any(|r| r.rtype == RecordType::Begin));
+    assert!(records.iter().any(|r| r.rtype == RecordType::Commit));
+    assert!(records.iter().any(|r| r.rtype == RecordType::HeapInsert));
+    assert!(records.iter().any(|r| r.rtype == RecordType::HeapUpdate));
 }
