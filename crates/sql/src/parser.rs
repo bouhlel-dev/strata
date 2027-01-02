@@ -759,23 +759,26 @@ mod tests {
         let Statement::Select(sel) = &stmts[0] else {
             panic!("expected select");
         };
-        match &sel.where_clause {
-            Some(Expr::Binary {
-                left,
-                op: BinaryOp::And,
-                right,
-            }) => {
-                assert!(matches!(left.as_ref(), Expr::IsNull { negated: true, .. }));
-                assert!(matches!(
-                    right.as_ref(),
-                    Expr::Binary {
-                        op: BinaryOp::And,
-                        ..
-                    }
-                ));
+        fn flatten_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            match e {
+                Expr::Binary {
+                    left,
+                    op: BinaryOp::And,
+                    right,
+                } => {
+                    flatten_and(left, out);
+                    flatten_and(right, out);
+                }
+                _ => out.push(e),
             }
-            _ => panic!("expected AND chain"),
         }
+        let mut parts = Vec::new();
+        flatten_and(sel.where_clause.as_ref().unwrap(), &mut parts);
+        assert_eq!(parts.len(), 4);
+        assert!(matches!(parts[0], Expr::IsNull { negated: true, .. }));
+        assert!(matches!(parts[1], Expr::In { negated: false, .. }));
+        assert!(matches!(parts[2], Expr::Between { negated: false, .. }));
+        assert!(matches!(parts[3], Expr::Like { negated: false, .. }));
     }
 
     #[test]
