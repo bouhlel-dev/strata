@@ -117,10 +117,33 @@ impl HeapFile {
 
     /// Update tuple bytes in place; errors if page cannot fit (no relocate).
     pub fn update_in_place(&self, rid: Rid, new_tuple: &[u8]) -> StorageResult<()> {
+        self.update_in_place_with_images(rid, new_tuple).map(|_| ())
+    }
+
+    /// Update tuple bytes in place and return (before_image, after_image) for WAL logging.
+    pub fn update_in_place_with_images(
+        &self,
+        rid: Rid,
+        new_tuple: &[u8],
+    ) -> StorageResult<([u8; crate::page::PAGE_SIZE], [u8; crate::page::PAGE_SIZE])> {
         let mut guard = self.pool.fetch_page(rid.page_id)?;
+        let before = guard.read(|p| p.data);
         let slot = guard.write(|p| p.update_tuple(rid.slot, new_tuple))?;
         debug_assert_eq!(slot, rid.slot);
-        Ok(())
+        let after = guard.read(|p| p.data);
+        Ok((before, after))
+    }
+
+    /// Physically delete a tuple and return (before_image, after_image) for WAL logging.
+    pub fn delete_with_images(
+        &self,
+        rid: Rid,
+    ) -> StorageResult<([u8; crate::page::PAGE_SIZE], [u8; crate::page::PAGE_SIZE])> {
+        let mut guard = self.pool.fetch_page(rid.page_id)?;
+        let before = guard.read(|p| p.data);
+        guard.write(|p| p.delete_tuple(rid.slot))?;
+        let after = guard.read(|p| p.data);
+        Ok((before, after))
     }
 
     pub fn scan(&self) -> StorageResult<Vec<HeapTuple>> {
