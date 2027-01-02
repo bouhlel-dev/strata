@@ -344,6 +344,11 @@ impl Database {
         if !self.wal_active {
             return Ok(());
         }
+        if !commit {
+            // Physically undo all page changes of this txn and log CLRs so that
+            // REDO reconstructs the rolled-back state even after a crash.
+            self.undo_page_records_after(INVALID_LSN)?;
+        }
         self.wal_prev_lsn = self.wal.append(WalRecord {
             lsn: 0,
             prev_lsn: self.wal_prev_lsn,
@@ -365,17 +370,10 @@ impl Database {
         Ok(())
     }
 
-    /// Restore page images to the state at `name`, logging compensation
-    /// page-image records so recovery replays the rolled-back state.
-    fn rollback_to_savepoint(&mut self, name: &str) -> Result<QueryResult, String> {
-        let Some(pos) = self
-            .savepoints
-            .iter()
-            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
-        else {
-            return Err(format!("savepoint '{}' does not exist", name));
-        };
-        let target_lsn = self.savepoints[pos].1;
+    /// Restore page images of the active transaction back to `target_lsn`,
+    /// logging compensation records (CLRs) for every undone page mutation.
+    fn undo_page_records_after(&mut self, target_lsn: u64) -> Result<(), String> {
+        self.wal.flush()?;
         let records = read_all_records_from_path(&self.wal_path())?;
         let undone: Vec<WalRecord> = records
             .into_iter()
@@ -406,6 +404,21 @@ impl Database {
                 undo_next_lsn: r.lsn,
             })?;
         }
+        Ok(())
+    }
+
+    /// Restore page images to the state at `name`, logging compensation
+    /// page-image records so recovery replays the rolled-back state.
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<QueryResult, String> {
+        let Some(pos) = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(format!("savepoint '{}' does not exist", name));
+        };
+        let target_lsn = self.savepoints[pos].1;
+        self.undo_page_records_after(target_lsn)?;
         self.savepoints.truncate(pos + 1);
         self.wal.flush()?;
         for heap in self.heaps.values() {
