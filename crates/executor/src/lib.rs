@@ -1608,8 +1608,8 @@ fn apply_set_op(
 ) -> Vec<Vec<Value>> {
     match op {
         SetOperator::Union => {
-            let mut out = left;
-            for row in right {
+            let mut out = Vec::new();
+            for row in left.into_iter().chain(right) {
                 if all || !out.contains(&row) {
                     out.push(row);
                 }
