@@ -1007,7 +1007,7 @@ impl Database {
         let projected_names: Vec<(String, Expr)> = if expand_star {
             col_names
                 .iter()
-                .map(|c| (c.clone(), Expr::Identifier(c.clone())))
+                .map(|c| (unqualified_name(c), Expr::Identifier(c.clone())))
                 .collect()
         } else {
             sel.items
@@ -1047,8 +1047,13 @@ impl Database {
     ) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
         match from {
             FromItem::Table(t) => {
+                let qualifier = t.alias.as_ref().unwrap_or(&t.name);
                 if let Some((cols, rows)) = ctes.get(&t.name.to_ascii_lowercase()) {
-                    return Ok((cols.clone(), rows.clone()));
+                    let qualified = cols
+                        .iter()
+                        .map(|c| format!("{}.{}", qualifier, unqualified_name(c)))
+                        .collect();
+                    return Ok((qualified, rows.clone()));
                 }
                 let schema = self
                     .catalog
@@ -1060,8 +1065,11 @@ impl Database {
                     .get(&t.name.to_ascii_lowercase())
                     .ok_or_else(|| "heap not found".to_string())?;
                 let tuples = heap.scan().map_err(|e| e.to_string())?;
-                let col_names: Vec<String> =
-                    schema.columns.iter().map(|c| c.name.clone()).collect();
+                let col_names: Vec<String> = schema
+                    .columns
+                    .iter()
+                    .map(|c| format!("{}.{}", qualifier, c.name))
+                    .collect();
                 let mut rows = Vec::new();
                 let snap = self.active_txn.as_ref().map(|t| t.snapshot.clone());
                 let my_txn = self
@@ -1184,8 +1192,12 @@ impl Database {
             }
             FromItem::Subquery { query, alias } => {
                 let res = self.exec_select_with_ctes(*query.clone(), ctes)?;
-                let _ = alias;
-                Ok((res.columns, res.rows))
+                let cols = res
+                    .columns
+                    .iter()
+                    .map(|c| format!("{}.{}", alias, unqualified_name(c)))
+                    .collect();
+                Ok((cols, res.rows))
             }
         }
     }
@@ -1201,6 +1213,9 @@ fn ok_msg(msg: &str) -> QueryResult {
 }
 fn is_true(v: &Value) -> bool {
     matches!(v, Value::Bool(true))
+}
+fn unqualified_name(col: &str) -> String {
+    col.rsplit('.').next().unwrap_or(col).to_string()
 }
 fn expr_name(expr: &Expr, i: usize) -> String {
     match expr {
@@ -1239,15 +1254,22 @@ fn eval_expr(expr: &Expr, cols: &[String], row: &[Value]) -> Result<Value, Strin
         Expr::Identifier(name) => {
             let idx = cols
                 .iter()
-                .position(|c| c.eq_ignore_ascii_case(name))
+                .position(|c| {
+                    c.eq_ignore_ascii_case(name) || unqualified_name(c).eq_ignore_ascii_case(name)
+                })
                 .ok_or_else(|| format!("unknown column '{name}'"))?;
             Ok(row[idx].clone())
         }
-        Expr::Qualified { column, .. } => {
+        Expr::Qualified { table, column } => {
+            let qualified = format!("{}.{}", table, column);
             let idx = cols
                 .iter()
-                .position(|c| c.eq_ignore_ascii_case(column))
-                .ok_or_else(|| format!("unknown column '{column}'"))?;
+                .position(|c| c.eq_ignore_ascii_case(&qualified))
+                .or_else(|| {
+                    cols.iter()
+                        .position(|c| unqualified_name(c).eq_ignore_ascii_case(column))
+                })
+                .ok_or_else(|| format!("unknown column '{qualified}'"))?;
             Ok(row[idx].clone())
         }
         Expr::Paren(e) => eval_expr(e, cols, row),
