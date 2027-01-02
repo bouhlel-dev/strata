@@ -691,6 +691,46 @@ impl Database {
         sel: Select,
         base_ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
     ) -> Result<QueryResult, String> {
+        if sel.set_ops.is_empty() {
+            return self.exec_select_core_with_ctes(sel, base_ctes);
+        }
+        let ops = sel.set_ops.clone();
+        let order = sel.order_by.clone();
+        let limit = sel.limit;
+        let mut acc = self.exec_select_core_with_ctes(sel, base_ctes)?;
+        for operand in ops {
+            let rhs = self.exec_select_with_ctes(*operand.query, base_ctes)?;
+            if acc.columns.len() != rhs.columns.len() {
+                return Err("set operation column count mismatch".into());
+            }
+            acc.rows = apply_set_op(operand.op, operand.all, acc.rows, rhs.rows);
+        }
+        if !order.is_empty() {
+            let cols = acc.columns.clone();
+            acc.rows.sort_by(|a, b| {
+                for ob in &order {
+                    let va = eval_expr(&ob.expr, &cols, a).unwrap_or(Value::Null);
+                    let vb = eval_expr(&ob.expr, &cols, b).unwrap_or(Value::Null);
+                    let cmp = compare_values(&va, &vb);
+                    if cmp != std::cmp::Ordering::Equal {
+                        return if ob.asc { cmp } else { cmp.reverse() };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        if let Some(limit) = limit {
+            acc.rows.truncate(limit);
+        }
+        acc.message = format!("SELECT {}", acc.rows.len());
+        Ok(acc)
+    }
+
+    fn exec_select_core_with_ctes(
+        &self,
+        sel: Select,
+        base_ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<QueryResult, String> {
         if sel.from.is_none() {
             let mut cols = Vec::new();
             let mut vals = Vec::new();
@@ -1298,6 +1338,68 @@ fn decode_row(bytes: &[u8]) -> Result<RowVersion, String> {
         xmax: 0,
         values,
     })
+}
+
+fn apply_set_op(
+    op: SetOperator,
+    all: bool,
+    left: Vec<Vec<Value>>,
+    right: Vec<Vec<Value>>,
+) -> Vec<Vec<Value>> {
+    match op {
+        SetOperator::Union => {
+            let mut out = left;
+            for row in right {
+                if all || !out.contains(&row) {
+                    out.push(row);
+                }
+            }
+            out
+        }
+        SetOperator::Intersect => {
+            if all {
+                let mut remaining = right;
+                let mut out = Vec::new();
+                for row in left {
+                    if let Some(pos) = remaining.iter().position(|r| r == &row) {
+                        out.push(row);
+                        remaining.remove(pos);
+                    }
+                }
+                out
+            } else {
+                let mut out = Vec::new();
+                for row in left {
+                    if right.contains(&row) && !out.contains(&row) {
+                        out.push(row);
+                    }
+                }
+                out
+            }
+        }
+        SetOperator::Except => {
+            if all {
+                let mut remaining = right;
+                let mut out = Vec::new();
+                for row in left {
+                    if let Some(pos) = remaining.iter().position(|r| r == &row) {
+                        remaining.remove(pos);
+                    } else {
+                        out.push(row);
+                    }
+                }
+                out
+            } else {
+                let mut out = Vec::new();
+                for row in left {
+                    if !right.contains(&row) && !out.contains(&row) {
+                        out.push(row);
+                    }
+                }
+                out
+            }
+        }
+    }
 }
 
 // WAL page-image payload helpers

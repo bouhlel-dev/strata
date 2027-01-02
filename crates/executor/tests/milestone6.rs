@@ -1,4 +1,4 @@
-use executor::Database;
+use executor::{Database, Value};
 use tempfile::tempdir;
 
 #[test]
@@ -82,4 +82,55 @@ fn delete_and_update_mvcc_basic() {
     assert_eq!(upd[0].rows_affected, 1);
     let after_upd = db.execute("SELECT id, v FROM t ORDER BY id;").unwrap();
     assert_eq!(after_upd[0].rows.len(), 2);
+}
+
+#[test]
+fn set_operations_union_intersect_except() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute("CREATE TABLE a (x INT);").unwrap();
+    db.execute("CREATE TABLE b (x INT);").unwrap();
+    db.execute("INSERT INTO a VALUES (1),(2),(2),(3);").unwrap();
+    db.execute("INSERT INTO b VALUES (2),(3),(4);").unwrap();
+
+    let union = db
+        .execute("SELECT x FROM a UNION SELECT x FROM b ORDER BY x;")
+        .unwrap();
+    assert_eq!(
+        union[0].rows,
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)],
+            vec![Value::Int(4)],
+        ]
+    );
+    let union_all = db
+        .execute("SELECT x FROM a UNION ALL SELECT x FROM b;")
+        .unwrap();
+    assert_eq!(union_all[0].rows.len(), 7);
+
+    let inter = db
+        .execute("SELECT x FROM a INTERSECT SELECT x FROM b ORDER BY x;")
+        .unwrap();
+    assert_eq!(
+        inter[0].rows,
+        vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+    );
+    let inter_all = db
+        .execute("SELECT x FROM a INTERSECT ALL SELECT x FROM b;")
+        .unwrap();
+    assert_eq!(inter_all[0].rows.len(), 3);
+
+    let except = db
+        .execute("SELECT x FROM a EXCEPT SELECT x FROM b;")
+        .unwrap();
+    assert_eq!(except[0].rows, vec![vec![Value::Int(1)]]);
+    let except_all = db
+        .execute("SELECT x FROM a EXCEPT ALL SELECT x FROM b;")
+        .unwrap();
+    assert_eq!(
+        except_all[0].rows,
+        vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+    );
 }
