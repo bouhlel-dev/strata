@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use storage::{BufferPoolConfig, HeapFile};
-use txn::{INVALID_TXN, IsolationLevel, Snapshot, TxnHandle, TxnManager};
+use txn::{INVALID_TXN, IsolationLevel, Snapshot, TxnHandle, TxnManager, TxnState};
 use wal::{INVALID_LSN, RecordType, WalManager, WalRecord, analyze, read_all_records_from_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -92,19 +92,22 @@ impl Database {
         } else {
             WalManager::create(&fs, &wal_path)?
         };
+        let records = wal.read_all().unwrap_or_default();
+        let next_txn = records.iter().map(|r| r.txn_id).max().unwrap_or(0) + 1;
         let mut db = Self {
             dir,
             fs,
             catalog: Catalog::new(),
             heaps: HashMap::new(),
             wal,
-            txn_mgr: TxnManager::new(),
+            txn_mgr: TxnManager::with_next_txn(next_txn),
             active_txn: None,
             wal_txn_id: 0,
             wal_prev_lsn: INVALID_LSN,
             wal_active: false,
             savepoints: Vec::new(),
         };
+        db.restore_txn_status(&records);
         db.load_catalog()?;
         db.recover()?;
         Ok(db)
@@ -153,24 +156,40 @@ impl Database {
         std::fs::write(self.catalog_path(), bytes).map_err(|e| e.to_string())
     }
 
-    /// ARIES-lite recovery: redo committed page mutations, undo losers.
+    /// Reapply transaction outcomes from the WAL so MVCC visibility after
+    /// restart agrees with durable commit/abort records.
+    fn restore_txn_status(&self, records: &[WalRecord]) {
+        let (winners, losers) = analyze(records);
+        for id in winners {
+            self.txn_mgr.record_status(id, TxnState::Committed);
+        }
+        for id in losers {
+            self.txn_mgr.record_status(id, TxnState::Aborted);
+        }
+        for r in records {
+            if r.rtype == RecordType::Abort {
+                self.txn_mgr.record_status(r.txn_id, TxnState::Aborted);
+            }
+        }
+    }
+
+    /// ARIES-lite recovery: redo page images in LSN order, undo losers.
     fn recover(&mut self) -> Result<(), String> {
         let records = read_all_records_from_path(&self.wal_path())?;
         if records.is_empty() {
             return Ok(());
         }
-        let (winners, losers) = analyze(&records);
-        // REDO: apply after-images for committed txns in LSN order
+        let (_winners, losers) = analyze(&records);
+        // REDO all page images in LSN order to reconstruct the durable page state.
+        // Uncommitted changes are subsequently undone in reverse LSN order below.
         for r in &records {
-            if winners.contains(&r.txn_id)
-                && matches!(
-                    r.rtype,
-                    RecordType::HeapInsert
-                        | RecordType::HeapUpdate
-                        | RecordType::HeapDelete
-                        | RecordType::Clr
-                )
-            {
+            if matches!(
+                r.rtype,
+                RecordType::HeapInsert
+                    | RecordType::HeapUpdate
+                    | RecordType::HeapDelete
+                    | RecordType::Clr
+            ) {
                 self.apply_after_image(r)?;
             }
         }
