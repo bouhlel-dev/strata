@@ -94,10 +94,31 @@ pub struct Savepoint {
 
 impl TxnManager {
     pub fn new() -> Self {
+        Self::with_next_txn(1)
+    }
+
+    /// Create a manager whose next transaction id is `next`, used to avoid
+    /// reusing transaction ids from a recovered WAL.
+    pub fn with_next_txn(next: TxnId) -> Self {
         Self {
-            next_txn: AtomicU64::new(1),
+            next_txn: AtomicU64::new(next),
             inner: Mutex::new(TxnInner::default()),
         }
+    }
+
+    /// Restore a transaction's durable status during recovery.
+    pub fn record_status(&self, txn_id: TxnId, state: TxnState) {
+        let mut inner = self.inner.lock();
+        match state {
+            TxnState::Committed => {
+                inner.committed.insert(txn_id);
+            }
+            TxnState::Aborted => {
+                inner.aborted.insert(txn_id);
+            }
+            TxnState::Active => {}
+        }
+        inner.txns.insert(txn_id, TxnEntry { state });
     }
 
     pub fn begin(&self, isolation: IsolationLevel) -> TxnHandle {
