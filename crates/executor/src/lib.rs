@@ -1008,19 +1008,38 @@ impl Database {
                             }
                         }
                     }
-                    _ => {
-                        // Right/Full basic fallback
-                        for lr in &lrows {
-                            for rr in &rrows {
+                    JoinType::Right | JoinType::Full => {
+                        let mut matched_left = vec![false; lrows.len()];
+                        let mut matched_right = vec![false; rrows.len()];
+                        for (li, lr) in lrows.iter().enumerate() {
+                            for (ri, rr) in rrows.iter().enumerate() {
                                 let mut row = lr.clone();
                                 row.extend(rr.clone());
-                                if let Some(onexpr) = on {
-                                    if is_true(&eval_expr(onexpr, &cols, &row)?) {
-                                        out.push(row);
-                                    }
-                                } else {
+                                let ok = match on {
+                                    Some(onexpr) => is_true(&eval_expr(onexpr, &cols, &row)?),
+                                    None => true,
+                                };
+                                if ok {
+                                    matched_left[li] = true;
+                                    matched_right[ri] = true;
                                     out.push(row);
                                 }
+                            }
+                        }
+                        if matches!(join_type, JoinType::Full) {
+                            for (li, lr) in lrows.iter().enumerate() {
+                                if !matched_left[li] {
+                                    let mut row = lr.clone();
+                                    row.extend(vec![Value::Null; rcols.len()]);
+                                    out.push(row);
+                                }
+                            }
+                        }
+                        for (ri, rr) in rrows.iter().enumerate() {
+                            if !matched_right[ri] {
+                                let mut row = vec![Value::Null; lcols.len()];
+                                row.extend(rr.clone());
+                                out.push(row);
                             }
                         }
                     }
