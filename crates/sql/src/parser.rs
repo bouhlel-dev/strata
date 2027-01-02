@@ -540,7 +540,7 @@ impl Parser {
         Ok(left)
     }
     fn parse_cmp(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_add()?;
+        let mut left = self.parse_predicates()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Eq => BinaryOp::Eq,
@@ -552,12 +552,69 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let right = self.parse_add()?;
+            let right = self.parse_predicates()?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
             };
+        }
+        Ok(left)
+    }
+
+    fn parse_predicates(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_add()?;
+        loop {
+            if self.consume_if(TokenKind::Is) {
+                let negated = self.consume_if(TokenKind::Not);
+                self.expect(TokenKind::Null)?;
+                left = Expr::IsNull {
+                    expr: Box::new(left),
+                    negated,
+                };
+                continue;
+            }
+            let negated = self.consume_if(TokenKind::Not);
+            if self.consume_if(TokenKind::In) {
+                self.expect(TokenKind::LParen)?;
+                let mut values = Vec::new();
+                if !self.at(TokenKind::RParen) {
+                    loop {
+                        values.push(self.parse_expr()?);
+                        if !self.consume_if(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(TokenKind::RParen)?;
+                left = Expr::In {
+                    expr: Box::new(left),
+                    values,
+                    negated,
+                };
+            } else if self.consume_if(TokenKind::Between) {
+                let low = self.parse_add()?;
+                self.expect(TokenKind::And)?;
+                let high = self.parse_add()?;
+                left = Expr::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated,
+                };
+            } else if self.consume_if(TokenKind::Like) {
+                let pattern = self.parse_add()?;
+                left = Expr::Like {
+                    expr: Box::new(left),
+                    pattern: Box::new(pattern),
+                    negated,
+                };
+            } else {
+                if negated {
+                    return Err("expected IN, BETWEEN, or LIKE after NOT".into());
+                }
+                break;
+            }
         }
         Ok(left)
     }
@@ -692,6 +749,34 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_predicates() {
+        let stmts = parse_sql(
+            "SELECT * FROM t WHERE a IS NOT NULL AND b IN (1, 2) AND c BETWEEN 3 AND 5 AND d LIKE 'x%';",
+        )
+        .unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("expected select");
+        };
+        match &sel.where_clause {
+            Some(Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            }) => {
+                assert!(matches!(left.as_ref(), Expr::IsNull { negated: true, .. }));
+                assert!(matches!(
+                    right.as_ref(),
+                    Expr::Binary {
+                        op: BinaryOp::And,
+                        ..
+                    }
+                ));
+            }
+            _ => panic!("expected AND chain"),
+        }
+    }
 
     #[test]
     fn parse_create_insert_select() {
