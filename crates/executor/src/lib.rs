@@ -78,6 +78,7 @@ pub struct Database {
     wal_txn_id: u64,
     wal_prev_lsn: u64,
     wal_active: bool,
+    savepoints: Vec<(String, u64)>,
 }
 
 impl Database {
@@ -102,6 +103,7 @@ impl Database {
             wal_txn_id: 0,
             wal_prev_lsn: INVALID_LSN,
             wal_active: false,
+            savepoints: Vec::new(),
         };
         db.load_catalog()?;
         db.recover()?;
@@ -163,7 +165,10 @@ impl Database {
             if winners.contains(&r.txn_id)
                 && matches!(
                     r.rtype,
-                    RecordType::HeapInsert | RecordType::HeapUpdate | RecordType::HeapDelete
+                    RecordType::HeapInsert
+                        | RecordType::HeapUpdate
+                        | RecordType::HeapDelete
+                        | RecordType::Clr
                 )
             {
                 self.apply_after_image(r)?;
@@ -174,7 +179,10 @@ impl Database {
             if losers.contains(&r.txn_id)
                 && matches!(
                     r.rtype,
-                    RecordType::HeapInsert | RecordType::HeapUpdate | RecordType::HeapDelete
+                    RecordType::HeapInsert
+                        | RecordType::HeapUpdate
+                        | RecordType::HeapDelete
+                        | RecordType::Clr
                 )
             {
                 self.apply_before_image(r)?;
@@ -319,6 +327,55 @@ impl Database {
         Ok(())
     }
 
+    /// Restore page images to the state at `name`, logging compensation
+    /// page-image records so recovery replays the rolled-back state.
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<QueryResult, String> {
+        let Some(pos) = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(format!("savepoint '{}' does not exist", name));
+        };
+        let target_lsn = self.savepoints[pos].1;
+        let records = read_all_records_from_path(&self.wal_path())?;
+        let undone: Vec<WalRecord> = records
+            .into_iter()
+            .filter(|r| {
+                r.txn_id == self.wal_txn_id
+                    && r.lsn > target_lsn
+                    && matches!(
+                        r.rtype,
+                        RecordType::HeapInsert | RecordType::HeapUpdate | RecordType::HeapDelete
+                    )
+            })
+            .collect();
+        for r in undone.iter().rev() {
+            let (table, before, after) = decode_page_payload_before_after(&r.payload)?;
+            let Some(heap) = self.heaps.get(&table.to_ascii_lowercase()) else {
+                continue;
+            };
+            write_page_image(heap, r.page_id, &before)?;
+            // CLR: before = current image, after = restored image.
+            let payload = encode_page_payload_before_after(&table, &after, &before);
+            self.wal_prev_lsn = self.wal.append(WalRecord {
+                lsn: 0,
+                prev_lsn: self.wal_prev_lsn,
+                txn_id: self.wal_txn_id,
+                rtype: RecordType::Clr,
+                page_id: r.page_id,
+                payload,
+                undo_next_lsn: r.lsn,
+            })?;
+        }
+        self.savepoints.truncate(pos + 1);
+        self.wal.flush()?;
+        for heap in self.heaps.values() {
+            heap.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(ok_msg("ROLLBACK TO SAVEPOINT"))
+    }
+
     pub fn execute(&mut self, sql_text: &str) -> Result<Vec<QueryResult>, String> {
         let stmts = parse_sql(sql_text)?;
         let mut out = Vec::new();
@@ -336,6 +393,7 @@ impl Database {
                 }
                 let txn = self.txn_mgr.begin(IsolationLevel::Snapshot);
                 self.wal_begin(txn.id)?;
+                self.savepoints.clear();
                 self.active_txn = Some(txn);
                 Ok(ok_msg("BEGIN"))
             }
@@ -344,6 +402,7 @@ impl Database {
                     return Err("no active transaction".into());
                 };
                 self.wal_end(true)?;
+                self.savepoints.clear();
                 self.txn_mgr.commit(&txn).map_err(|e| e.to_string())?;
                 Ok(ok_msg("COMMIT"))
             }
@@ -352,18 +411,37 @@ impl Database {
                     return Err("no active transaction".into());
                 };
                 self.wal_end(false)?;
+                self.savepoints.clear();
                 self.txn_mgr.abort(&txn);
                 Ok(ok_msg("ROLLBACK"))
             }
-            Statement::Rollback(Some(_name)) => {
-                // Savepoint rollback not fully wired to row undo yet.
-                Ok(ok_msg("ROLLBACK TO SAVEPOINT"))
+            Statement::Rollback(Some(name)) => {
+                if self.active_txn.is_none() {
+                    return Err("no active transaction".into());
+                }
+                self.rollback_to_savepoint(&name)
             }
-            Statement::Savepoint(_name) => {
-                // Savepoint metadata not fully wired to row undo yet.
+            Statement::Savepoint(name) => {
+                if self.active_txn.is_none() {
+                    return Err("no active transaction".into());
+                }
+                self.savepoints.push((name, self.wal_prev_lsn));
                 Ok(ok_msg("SAVEPOINT"))
             }
-            Statement::ReleaseSavepoint(_name) => Ok(ok_msg("RELEASE SAVEPOINT")),
+            Statement::ReleaseSavepoint(name) => {
+                if self.active_txn.is_none() {
+                    return Err("no active transaction".into());
+                }
+                let Some(pos) = self
+                    .savepoints
+                    .iter()
+                    .rposition(|(n, _)| n.eq_ignore_ascii_case(&name))
+                else {
+                    return Err(format!("savepoint '{}' does not exist", name));
+                };
+                self.savepoints.truncate(pos);
+                Ok(ok_msg("RELEASE SAVEPOINT"))
+            }
             stmt => {
                 let implicit = if self.active_txn.is_none() {
                     let t = self.txn_mgr.begin(IsolationLevel::Snapshot);
@@ -394,6 +472,7 @@ impl Database {
                             self.txn_mgr.abort(&txn);
                         }
                     }
+                    self.savepoints.clear();
                 }
                 res
             }
