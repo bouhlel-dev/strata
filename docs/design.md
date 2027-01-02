@@ -73,9 +73,10 @@ versions, savepoint/txn SQL parsing, joins, aggregates, CTEs, set operations,
 - Savepoints track transaction status only; row-level undo to a savepoint is not implemented.
 - No snapshot write-conflict detection / first-updater-wins enforcement.
 - No persistent transaction status table; abort/commit state is in-memory across restarts.
-- Right/full outer joins lack full semantics; correlated subqueries, recursive CTEs,
-  window functions, and SQL constraints (beyond `NOT NULL` checks on insert and
-  declared `PRIMARY KEY`) are not implemented.
+- Qualified column names (`a.id` vs `b.id`) are resolved by column name only, not by
+  table alias; correlated subqueries, recursive CTEs, window functions, and SQL
+  constraints (beyond `NOT NULL` checks on insert and declared `PRIMARY KEY`) are
+  not implemented.
 - B+tree is not wired into the SQL executor; table scans are always heap scans.
 - No pgwire server, authentication, replication, backups, PITR, optimizer/statistics,
   EXPLAIN, or console/observability stack yet.

@@ -29,14 +29,14 @@ listed here is unsupported.
 - Set operations: `UNION [ALL|DISTINCT]`, `INTERSECT [ALL|DISTINCT]`, `EXCEPT [ALL|DISTINCT]`
 - Expressions: identifiers and `table.column`, integer/float/string/bool/null literals,
   unary `NOT`/`-`, binary `=`, `<>`/`!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `+`, `-`, `*`, `/`,
-  parentheses, and function calls: `LOWER`/`UPPER` in row expressions;
-  `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` in grouped/`HAVING` expressions.
+  postfix `IS [NOT] NULL`, `[NOT] IN (...)`, `[NOT] BETWEEN a AND b`, `[NOT] LIKE pattern`
+  (`%` and `_` wildcards), parentheses, and function calls: `LOWER`/`UPPER` in row
+  expressions; `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` in grouped/`HAVING` expressions.
 
 ## Not supported yet
 
-Recursive CTEs, correlated subqueries, `IN`/`BETWEEN`/`LIKE`/`IS NULL`, `CASE`,
-window functions, `DISTINCT` in projection, `OFFSET`, `RETURNING`, `ALTER TABLE`,
-foreign keys/unique constraints/check constraints, triggers, views, schemas,
-index creation, `EXPLAIN`, and full `RIGHT`/`FULL JOIN` semantics.
+Recursive CTEs, correlated subqueries, `CASE`, window functions, `DISTINCT` in
+projection, `OFFSET`, `RETURNING`, `ALTER TABLE`, foreign keys/unique constraints/check
+constraints, triggers, views, schemas, index creation, and `EXPLAIN`.
 
 See [design.md](design.md) for storage, MVCC, and WAL details.

@@ -21,8 +21,8 @@ Strata is a relational database engine written from scratch in Rust (a mini Post
 
 - No savepoint row-level undo, snapshot write-conflict detection, or persistent transaction status table.
 - Serializable isolation is documented strict 2PL (not SSI).
-- Right/full outer joins lack full semantics; no recursive CTEs, correlated subqueries,
-  window functions, `IN`/`BETWEEN`/`LIKE`/`IS NULL`, `CASE`, `OFFSET`, `RETURNING`,
+- Qualified column names resolve by column name only (not table alias); no recursive
+  CTEs, correlated subqueries, window functions, `CASE`, `DISTINCT`, `OFFSET`, `RETURNING`,
   `ALTER TABLE`, or enforced unique/foreign-key/check constraints.
 - No optimizer/statistics/EXPLAIN, pgwire/psql server, replication/backups/PITR,
   M3 console, i18n, or observability stack yet.
