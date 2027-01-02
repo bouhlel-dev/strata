@@ -8,7 +8,7 @@ use txn::{INVALID_TXN, IsolationLevel, TxnManager};
 fn write_skew_absent_under_serializable_present_under_si_model() {
     // Model two doctors on call; invariant: at least one must remain on call.
     // SI model (no locks): both read both rows as on_call=true, both commit setting self off -> skew.
-    let tm = TxnManager::new();
+    let tm = TxnManager::with_next_txn(1000);
     let t1 = tm.begin(IsolationLevel::Snapshot);
     let t2 = tm.begin(IsolationLevel::Snapshot);
     // Both see committed state from before (modeled as visible rows).
@@ -34,8 +34,8 @@ fn write_skew_absent_under_serializable_present_under_si_model() {
     tm2.lock_read(&s1, "doctor:bob").unwrap();
     tm2.lock_read(&s2, "doctor:alice").unwrap();
     tm2.lock_read(&s2, "doctor:bob").unwrap();
-    // t1 tries to write bob, t2 tries to write alice -> conflict under strict 2PL
-    tm2.lock_write(&s1, "doctor:bob").unwrap();
-    let err = tm2.lock_write(&s2, "doctor:alice").unwrap_err();
+    // Under strict 2PL, upgrading a shared read lock to an exclusive write lock
+    // conflicts while the other transaction still holds a read lock on that row.
+    let err = tm2.lock_write(&s1, "doctor:bob").unwrap_err();
     assert!(err.contains("conflict") || err.contains("deadlock"));
 }
